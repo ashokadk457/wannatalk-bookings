@@ -26,6 +26,7 @@ export default function DirectoryPage({ providers = false }: { providers?: boole
     await run(async () => { const result = await mutate<{ created: string[]; errors: { row: number; error: string }[] }>('/patients/import', 'POST', { rows: rows.map((r) => ({ title: r.title, firstName: r.firstname, lastName: r.lastname, email: r.email, mobile: r.phone, identityDocument: r['southafricanid/passport'], dateOfBirth: r.dateofbirth, nationality: r.nationality, preferredContact: r.preferredcontact, pwd: r.pwd })) }); setImportResults([...result.created.map((email) => ({ row: 0, status: 'Success', email, reason: 'Imported successfully' })), ...result.errors.map((e) => ({ row: e.row, status: 'Failed', email: '', reason: e.error }))]); await refresh(); }, 'Import complete');
   }
   const admin = user?.role === 'admin',
+    canEditProvider = providers && user?.role === 'provider_manager',
     source = providers ? data.providers : data.patients;
   const rows = source
     .filter(
@@ -147,7 +148,7 @@ export default function DirectoryPage({ providers = false }: { providers?: boole
                       </td>
                       <td>
                         <div className={`actions directory-row-actions${p ? ' provider-row-actions' : ' patient-row-actions'}`}>
-                          {admin && (
+                          {(admin || canEditProvider) && (
                             <>
                               <button
                                 className="btn secondary small"
@@ -155,20 +156,20 @@ export default function DirectoryPage({ providers = false }: { providers?: boole
                               >
                                 Edit
                               </button>
-                              <button
-                                disabled={busy}
-                                className={`btn small ${account.is_active ? 'danger' : ''}`}
-                                onClick={() => void toggle(account)}
-                              >
-                                {account.is_active ? 'Deactivate' : 'Reactivate'}
-                              </button>
+                              {admin && <button
+                                  disabled={busy}
+                                  className={`btn small ${account.is_active ? 'danger' : ''}`}
+                                  onClick={() => void toggle(account)}
+                                >
+                                  {account.is_active ? 'Deactivate' : 'Reactivate'}
+                                </button>}
                             </>
                           )}
                           {p ? (
                             <button
                               className="btn secondary small"
                               onClick={() =>
-                                navigate('/admin/availability', { state: { providerId: p.id } })
+                                navigate(`/${user?.role}/availability`, { state: { providerId: p.id } })
                               }
                             >
                               Calendar

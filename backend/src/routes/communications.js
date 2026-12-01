@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { cleanChannels, sendPatientCommunication } from '../communications.js';
 import { authRequired } from '../middleware/authRequired.js';
+import { canAccessProvider } from '../providerAccess.js';
 
 export const communicationsRouter = Router();
 
@@ -36,12 +37,15 @@ async function providerMayContactPatient(providerId, patientId) {
   return Boolean(result.rows[0]);
 }
 
-communicationsRouter.get('/', authRequired(['admin', 'provider']), async (req, res) => {
+communicationsRouter.get('/', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const params = [];
   let where = '';
   if (req.user.role === 'provider') {
     params.push(req.user.id);
     where = `WHERE EXISTS (SELECT 1 FROM providers p WHERE p.id = d.provider_id AND p.user_id = $1)`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    where = `WHERE EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=d.provider_id AND pma.user_id=$1)`;
   }
   const result = await query(
     `SELECT d.id, d.patient_id, d.provider_id, d.channel, d.recipient, d.subject, d.message_text,
@@ -59,7 +63,7 @@ communicationsRouter.get('/', authRequired(['admin', 'provider']), async (req, r
   res.json({ deliveries: result.rows });
 });
 
-communicationsRouter.post('/send', authRequired(['admin', 'provider']), async (req, res) => {
+communicationsRouter.post('/send', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const patientId = String(req.body.patientId || '');
   let providerId = req.body.providerId ? String(req.body.providerId) : null;
   const channels = cleanChannels(req.body.channels);
@@ -70,6 +74,7 @@ communicationsRouter.post('/send', authRequired(['admin', 'provider']), async (r
     providerId = await providerForUser(req.user.id);
     if (!providerId || !(await providerMayContactPatient(providerId, patientId))) return res.status(403).json({ error: 'You may only contact your own patients' });
   }
+  if (req.user.role === 'provider_manager' && (!providerId || !(await canAccessProvider(req.user, providerId)) || !(await providerMayContactPatient(providerId, patientId)))) return res.status(403).json({ error: 'You may only contact patients of assigned providers' });
   const result = await sendPatientCommunication({ patientId, providerId, sentByUserId: req.user.id, channels, subject, message });
   await query(
     `INSERT INTO audit_logs (user_id, user_name, user_role, action, details)
@@ -79,7 +84,7 @@ communicationsRouter.post('/send', authRequired(['admin', 'provider']), async (r
   res.status(201).json({ deliveries: result.deliveries });
 });
 
-communicationsRouter.post('/bulk-send', authRequired(['admin', 'provider']), async (req, res, next) => {
+communicationsRouter.post('/bulk-send', authRequired(['admin', 'provider', 'provider_manager']), async (req, res, next) => {
   try {
   const patientIds = [...new Set(Array.isArray(req.body.patientIds) ? req.body.patientIds.map(String).filter(Boolean) : [])];
   const appointmentIds = [...new Set(Array.isArray(req.body.appointmentIds) ? req.body.appointmentIds.map(String).filter(Boolean) : [])];
@@ -91,18 +96,19 @@ communicationsRouter.post('/bulk-send', authRequired(['admin', 'provider']), asy
   if (!patientIds.length || !message || !channels.length) return res.status(400).json({ error: 'Patients, message, and delivery channel are required' });
   const providerId = req.user.role === 'provider' ? await providerForUser(req.user.id) : (req.body.providerId ? String(req.body.providerId) : null);
   if (req.user.role === 'provider' && !providerId) return res.status(403).json({ error: 'Provider account is not linked' });
-  const appointmentResult = appointmentIds.length ? await query(`SELECT a.id, a.patient_id, a.appointment_date::date::text AS appointment_date, a.appointment_time::time::text AS appointment_time, (a.appointment_time + (a.duration_minutes * interval '1 minute'))::time::text AS end_time, a.mode, pu.full_name AS patient_name, pr.full_name AS provider_name FROM appointments a JOIN patients pat ON pat.id = a.patient_id JOIN app_users pu ON pu.id = pat.user_id JOIN providers pro ON pro.id = a.provider_id JOIN app_users pr ON pr.id = pro.user_id WHERE a.id = ANY($1::uuid[]) AND ($2 OR a.status NOT IN ('Cancelled','No-show'))`, [appointmentIds, includeCancelled]) : { rows: [] };
+  if (req.user.role === 'provider_manager' && (!providerId || !(await canAccessProvider(req.user, providerId)))) return res.status(404).json({ error: 'Provider not found' });
+  const appointmentResult = appointmentIds.length ? await query(`SELECT a.id, a.patient_id, a.appointment_date::date::text AS appointment_date, a.appointment_time::time::text AS appointment_time, (a.appointment_time + (a.duration_minutes * interval '1 minute'))::time::text AS end_time, a.mode, pu.full_name AS patient_name, pr.full_name AS provider_name FROM appointments a JOIN patients pat ON pat.id = a.patient_id JOIN app_users pu ON pu.id = pat.user_id JOIN providers pro ON pro.id = a.provider_id JOIN app_users pr ON pr.id = pro.user_id WHERE a.id = ANY($1::uuid[]) AND ($2 OR a.status NOT IN ('Cancelled','No-show')) AND ($3::uuid IS NULL OR a.provider_id=$3)`, [appointmentIds, includeCancelled, req.user.role === 'admin' ? null : providerId]) : { rows: [] };
   const targets = patientIds.map((patientId) => appointmentResult.rows.find((row) => row.patient_id === patientId) || { patient_id: patientId });
   const prepared = [];
   for (const target of targets) {
-    if (req.user.role === 'provider' && !(await providerMayContactPatient(providerId, target.patient_id))) return res.status(403).json({ error: 'You may only contact your own patients' });
+    if (['provider', 'provider_manager'].includes(req.user.role) && !(await providerMayContactPatient(providerId, target.patient_id))) return res.status(403).json({ error: 'You may only contact patients of the selected provider' });
     const renderedChannels = Object.fromEntries(Object.entries(channelMessages).map(([channel, content]) => [channel, { subject: render(content.subject, target), message: render(content.message, target) }]));
     prepared.push({ target, renderedChannels, renderedSubject: render(subject, target), renderedMessage: render(message, target) });
   }
   const results = [];
   for (const { target, renderedChannels, renderedSubject, renderedMessage } of prepared) {
     const patientId = target.patient_id;
-    if (req.user.role === 'provider' && !(await providerMayContactPatient(providerId, patientId))) continue;
+    if (['provider', 'provider_manager'].includes(req.user.role) && !(await providerMayContactPatient(providerId, patientId))) continue;
     results.push(await sendPatientCommunication({ patientId, providerId, appointmentId: target.id || null, sentByUserId: req.user.id, channels, subject: renderedSubject, message: renderedMessage, channelMessages: renderedChannels }));
   }
   res.status(201).json({ patients: results.length, deliveries: results.flatMap((item) => item.deliveries) });

@@ -5,18 +5,15 @@ import { cleanPolicyHtml } from '../policyContent.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { accessibleProviderIds, canAccessProvider, requireProviderAccess } from '../providerAccess.js';
 
 export const providersRouter = Router();
 
-function canManageProviderBilling(user, providerUserId) {
-  return user.role === 'admin' || (user.role === 'provider' && user.id === providerUserId);
-}
-
-providersRouter.post('/:id/billing-logo', authRequired(['admin', 'provider']), async (req, res, next) => {
+providersRouter.post('/:id/billing-logo', authRequired(['admin', 'provider', 'provider_manager']), async (req, res, next) => {
   try {
     const owner = await query(`SELECT user_id FROM providers WHERE id=$1`, [req.params.id]);
     if (!owner.rows[0]) return res.status(404).json({ error: 'Provider not found' });
-    if (!canManageProviderBilling(req.user, owner.rows[0].user_id)) return res.status(403).json({ error: 'Not allowed' });
+    if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
     const match = /^data:(image\/(png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body.dataUrl || ''));
     if (!match) return res.status(400).json({ error: 'Upload a PNG, JPG or WebP logo' });
     const bytes = Buffer.from(match[3], 'base64');
@@ -34,7 +31,7 @@ providersRouter.post('/:id/billing-logo', authRequired(['admin', 'provider']), a
   } catch (error) { next(error); }
 });
 
-providersRouter.get('/:id/billing-profile', authRequired(['admin', 'provider']), async (req, res, next) => {
+providersRouter.get('/:id/billing-profile', authRequired(['admin', 'provider', 'provider_manager']), async (req, res, next) => {
   try {
     const result = await query(
       `SELECT p.id AS provider_id, p.user_id, p.practice_number, p.medical_registration_number,
@@ -60,17 +57,17 @@ providersRouter.get('/:id/billing-profile', authRequired(['admin', 'provider']),
     );
     const profile = result.rows[0];
     if (!profile) return res.status(404).json({ error: 'Provider not found' });
-    if (!canManageProviderBilling(req.user, profile.user_id)) return res.status(403).json({ error: 'Not allowed' });
+    if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
     delete profile.user_id;
     res.json({ profile });
   } catch (error) { next(error); }
 });
 
-providersRouter.put('/:id/billing-profile', authRequired(['admin', 'provider']), async (req, res, next) => {
+providersRouter.put('/:id/billing-profile', authRequired(['admin', 'provider', 'provider_manager']), async (req, res, next) => {
   try {
     const owner = await query(`SELECT user_id FROM providers WHERE id = $1`, [req.params.id]);
     if (!owner.rows[0]) return res.status(404).json({ error: 'Provider not found' });
-    if (!canManageProviderBilling(req.user, owner.rows[0].user_id)) return res.status(403).json({ error: 'Not allowed' });
+    if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
 
     const text = (value, max) => String(value || '').trim().slice(0, max) || null;
     const registeredName = text(req.body.registeredBusinessName, 200);
@@ -144,20 +141,21 @@ providersRouter.get('/:id/cancellation-policy', authRequired(), async (req, res,
     res.json({provider});
   } catch(error) {next(error);}
 });
-providersRouter.patch('/:id/cancellation-policy', authRequired(['provider']), async (req,res,next) => {
+providersRouter.patch('/:id/cancellation-policy', authRequired(['provider', 'provider_manager']), async (req,res,next) => {
   try {
     if (typeof req.body.policy !== 'string' || req.body.policy.length > 10000) return res.status(400).json({error:'Cancellation policy must be text of at most 10,000 characters'});
     if (req.body.format !== undefined && !['html','text'].includes(req.body.format)) return res.status(400).json({error:'Invalid policy format'});
     const format = req.body.format || 'text';
     const policy = format === 'html' ? cleanPolicyHtml(req.body.policy) : req.body.policy.trim();
-    const result = await query('UPDATE providers SET cancellation_policy=$1,cancellation_policy_format=$4,updated_at=now() WHERE id=$2 AND user_id=$3 RETURNING id', [policy || null,req.params.id,req.user.id,format]);
+    await requireProviderAccess(req.user, req.params.id);
+    const result = await query('UPDATE providers SET cancellation_policy=$1,cancellation_policy_format=$3,updated_at=now() WHERE id=$2 RETURNING id', [policy || null,req.params.id,format]);
     if (!result.rows[0]) return res.status(404).json({error:'Provider not found'});
     res.json({ok:true});
   } catch(error) {next(error);}
 });
 
 providersRouter.get('/', authRequired(), async (req, res) => {
-  const ownUserId = req.user.role === 'provider' ? req.user.id : null;
+  const providerIds = req.user.role === 'patient' ? null : await accessibleProviderIds(req.user);
   const result = await query(
     `SELECT p.id, u.full_name, u.email, u.mobile, u.is_active, p.title, p.professional_title, p.specialty,
             p.sub_specialties, p.medical_registration_number, p.practice_number, p.practice_setting,
@@ -167,15 +165,16 @@ providersRouter.get('/', authRequired(), async (req, res) => {
      JOIN app_users u ON u.id = p.user_id
      LEFT JOIN provider_locations pl ON pl.provider_id = p.id
      LEFT JOIN locations l ON l.id = pl.location_id
-     WHERE u.registration_status = 'approved' AND ($1::uuid IS NULL OR u.id = $1)
+     WHERE u.registration_status = 'approved' AND ($1::uuid[] IS NULL OR p.id = ANY($1::uuid[]))
      GROUP BY p.id, u.full_name, u.email, u.mobile, u.is_active
      ORDER BY u.full_name`,
-    [ownUserId]
+    [providerIds]
   );
   res.json({ providers: result.rows });
 });
 
 providersRouter.get('/:id/availability', authRequired(), async (req, res) => {
+  if (req.user.role === 'provider_manager') await requireProviderAccess(req.user, req.params.id);
   const [availabilityResult, blocksResult, busyResult, locationAvailabilityResult, unavailableDaysResult, unavailableSlotsResult, overridesResult] = await Promise.all([
     query(
       `SELECT day_of_week, is_available, start_time, end_time
@@ -209,8 +208,8 @@ providersRouter.get('/:id/availability', authRequired(), async (req, res) => {
   res.json({ availability: availabilityResult.rows, blocks: blocksResult.rows, busy: busyResult.rows, locationAvailability: locationAvailabilityResult.rows, unavailableDays: unavailableDaysResult.rows, unavailableSlots: unavailableSlotsResult.rows, availabilityOverrides: overridesResult.rows });
 });
 
-providersRouter.put('/:id/location-availability', authRequired(['provider', 'admin']), async (req, res) => {
-  if (req.user.role === 'provider' && !(await query(`SELECT id FROM providers WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id])).rows[0]) return res.status(403).json({ error: 'Not allowed' });
+providersRouter.put('/:id/location-availability', authRequired(['provider', 'provider_manager', 'admin']), async (req, res) => {
+  if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
   const locationId = String(req.body.locationId || '');
   const availability = Array.isArray(req.body.availability) ? req.body.availability : [];
   if (!locationId || availability.length !== 7) return res.status(400).json({ error: 'Location and all seven days are required' });
@@ -230,9 +229,7 @@ providersRouter.put('/:id/location-availability', authRequired(['provider', 'adm
 });
 
 async function assertProviderScheduleAccess(user, providerId) {
-  if (user.role === 'admin') return;
-  const owner = await query(`SELECT id FROM providers WHERE id=$1 AND user_id=$2`, [providerId, user.id]);
-  if (!owner.rows[0]) throw Object.assign(new Error('Not allowed'), { statusCode: 403 });
+  await requireProviderAccess(user, providerId);
 }
 function templateRows(input) {
   const rows = Array.isArray(input) ? input : [];
@@ -250,25 +247,25 @@ async function saveWeeklyTemplate(client, providerId, templateId, rows) {
     await client.query(`INSERT INTO provider_weekly_schedule_template_rows(template_id,day_of_week,location_id,is_available,online_booking_enabled,start_time,end_time) VALUES($1,$2,$3,$4,$5,$6,$7)`, [templateId,row.day,row.locationId,row.available,row.available && row.online,row.start,row.end]);
   }
 }
-providersRouter.get('/:id/weekly-templates', authRequired(['provider', 'admin']), async (req,res,next) => { try {
+providersRouter.get('/:id/weekly-templates', authRequired(['provider', 'provider_manager', 'admin']), async (req,res,next) => { try {
   await assertProviderScheduleAccess(req.user, req.params.id);
   const result=await query(`SELECT t.id,t.name,t.created_at,t.updated_at,COALESCE(json_agg(json_build_object('dayOfWeek',r.day_of_week,'locationId',r.location_id,'isAvailable',r.is_available,'onlineBookingEnabled',r.online_booking_enabled,'startTime',r.start_time::text,'endTime',r.end_time::text) ORDER BY r.day_of_week) FILTER(WHERE r.template_id IS NOT NULL),'[]') rows FROM provider_weekly_schedule_templates t LEFT JOIN provider_weekly_schedule_template_rows r ON r.template_id=t.id WHERE t.provider_id=$1 GROUP BY t.id ORDER BY t.updated_at DESC,t.name`,[req.params.id]);
   res.json({templates:result.rows});
 } catch(error){next(error);} });
-providersRouter.post('/:id/weekly-templates', authRequired(['provider', 'admin']), async (req,res,next) => { try {
+providersRouter.post('/:id/weekly-templates', authRequired(['provider', 'provider_manager', 'admin']), async (req,res,next) => { try {
   await assertProviderScheduleAccess(req.user, req.params.id); const name=String(req.body.name||'').trim().slice(0,80); if(!name) throw Object.assign(new Error('Enter a template name'),{statusCode:400}); const rows=templateRows(req.body.rows);
   const template=await withTransaction(async client=>{const saved=await client.query(`INSERT INTO provider_weekly_schedule_templates(provider_id,name,created_by_user_id) VALUES($1,$2,$3) RETURNING id,name,created_at,updated_at`,[req.params.id,name,req.user.id]);await saveWeeklyTemplate(client,req.params.id,saved.rows[0].id,rows);return saved.rows[0];}); res.status(201).json({template});
 } catch(error){next(error);} });
-providersRouter.put('/:id/weekly-templates/:templateId', authRequired(['provider', 'admin']), async (req,res,next) => { try {
+providersRouter.put('/:id/weekly-templates/:templateId', authRequired(['provider', 'provider_manager', 'admin']), async (req,res,next) => { try {
   await assertProviderScheduleAccess(req.user, req.params.id); const rows=templateRows(req.body.rows);
   await withTransaction(async client=>{const found=await client.query(`SELECT id FROM provider_weekly_schedule_templates WHERE id=$1 AND provider_id=$2 FOR UPDATE`,[req.params.templateId,req.params.id]);if(!found.rows[0])throw Object.assign(new Error('Weekly template not found'),{statusCode:404});await saveWeeklyTemplate(client,req.params.id,req.params.templateId,rows);await client.query(`UPDATE provider_weekly_schedule_templates SET updated_at=now() WHERE id=$1`,[req.params.templateId]);});res.json({ok:true});
 } catch(error){next(error);} });
-providersRouter.delete('/:id/weekly-templates/:templateId', authRequired(['provider', 'admin']), async (req,res,next) => { try {
+providersRouter.delete('/:id/weekly-templates/:templateId', authRequired(['provider', 'provider_manager', 'admin']), async (req,res,next) => { try {
   await assertProviderScheduleAccess(req.user, req.params.id); const result=await query(`DELETE FROM provider_weekly_schedule_templates WHERE id=$1 AND provider_id=$2 RETURNING id`,[req.params.templateId,req.params.id]);if(!result.rows[0])return res.status(404).json({error:'Weekly template not found'});res.status(204).end();
 } catch(error){next(error);} });
 
-providersRouter.post('/:id/unavailable', authRequired(['provider', 'admin']), async (req, res) => {
-  if (req.user.role === 'provider' && !(await query(`SELECT id FROM providers WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id])).rows[0]) return res.status(403).json({ error: 'Not allowed' });
+providersRouter.post('/:id/unavailable', authRequired(['provider', 'provider_manager', 'admin']), async (req, res) => {
+  if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
   const locationId = null, date = String(req.body.date || ''), startTime = req.body.startTime || null, endTime = req.body.endTime || null, reason = String(req.body.reason || '').slice(0, 200);
   if (!date) return res.status(400).json({ error: 'Date is required' });
   const result = startTime && endTime
@@ -277,7 +274,7 @@ providersRouter.post('/:id/unavailable', authRequired(['provider', 'admin']), as
   res.status(201).json({ unavailable: result.rows[0] });
 });
 
-providersRouter.post('/:id/availability-overrides', authRequired(['provider', 'admin']), async (req, res, next) => {
+providersRouter.post('/:id/availability-overrides', authRequired(['provider', 'provider_manager', 'admin']), async (req, res, next) => {
   try {
     await assertProviderScheduleAccess(req.user, req.params.id);
     const date = String(req.body.date || '').slice(0, 10);
@@ -299,7 +296,7 @@ providersRouter.post('/:id/availability-overrides', authRequired(['provider', 'a
   } catch (error) { next(error); }
 });
 
-providersRouter.delete('/:id/availability-overrides/:entryId', authRequired(['provider', 'admin']), async (req, res, next) => {
+providersRouter.delete('/:id/availability-overrides/:entryId', authRequired(['provider', 'provider_manager', 'admin']), async (req, res, next) => {
   try {
     await assertProviderScheduleAccess(req.user, req.params.id);
     const result = await query(`DELETE FROM provider_availability_overrides WHERE id=$1 AND provider_id=$2 RETURNING id`, [req.params.entryId, req.params.id]);
@@ -308,10 +305,8 @@ providersRouter.delete('/:id/availability-overrides/:entryId', authRequired(['pr
   } catch (error) { next(error); }
 });
 
-providersRouter.delete('/:id/unavailable/:kind/:entryId', authRequired(['provider', 'admin']), async (req, res) => {
-  if (req.user.role === 'provider' && !(await query(`SELECT id FROM providers WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id])).rows[0]) {
-    return res.status(403).json({ error: 'Not allowed' });
-  }
+providersRouter.delete('/:id/unavailable/:kind/:entryId', authRequired(['provider', 'provider_manager', 'admin']), async (req, res) => {
+  if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
   const table = req.params.kind === 'day'
     ? 'provider_unavailable_days'
     : req.params.kind === 'slot'
@@ -336,12 +331,9 @@ providersRouter.delete('/:id/unavailable/:kind/:entryId', authRequired(['provide
   res.status(204).end();
 });
 
-providersRouter.patch('/:id/status', authRequired(['provider', 'admin']), async (req, res) => {
+providersRouter.patch('/:id/status', authRequired(['provider', 'provider_manager', 'admin']), async (req, res) => {
   const online = Boolean(req.body.isOnline);
-  if (req.user.role === 'provider') {
-    const owner = await query(`SELECT id FROM providers WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-    if (!owner.rows[0]) return res.status(403).json({ error: 'Not allowed' });
-  }
+  if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
   const result = await query(
     `UPDATE providers SET is_online = $1, updated_at = now()
      WHERE id = $2
@@ -357,7 +349,7 @@ providersRouter.patch('/:id/status', authRequired(['provider', 'admin']), async 
   res.json({ provider: result.rows[0] });
 });
 
-providersRouter.patch('/:id/profile', authRequired(['provider', 'admin']), async (req, res, next) => {
+providersRouter.patch('/:id/profile', authRequired(['provider', 'provider_manager', 'admin']), async (req, res, next) => {
   try {
   if (req.body.fullAddress !== undefined && (typeof req.body.fullAddress !== 'string' || req.body.fullAddress.length > 1000)) return res.status(400).json({ error: 'Full address must be text of at most 1000 characters' });
   const fullName = String(req.body.fullName || '').trim().slice(0, 100);
@@ -380,7 +372,7 @@ providersRouter.patch('/:id/profile', authRequired(['provider', 'admin']), async
     );
     const current = currentResult.rows[0];
     if (!current) return null;
-    if (req.user.role === 'provider' && current.user_id !== req.user.id) {
+    if (!(await canAccessProvider(req.user, req.params.id, client))) {
       const error = new Error('Not allowed');
       error.statusCode = 403;
       throw error;
@@ -504,14 +496,11 @@ providersRouter.patch('/:id/reactivate', authRequired(['admin']), async (req, re
   res.json({ provider });
 });
 
-providersRouter.put('/:id/availability', authRequired(['provider', 'admin']), async (req, res) => {
+providersRouter.put('/:id/availability', authRequired(['provider', 'provider_manager', 'admin']), async (req, res) => {
   const availability = Array.isArray(req.body.availability) ? req.body.availability : [];
   if (availability.length !== 7) return res.status(400).json({ error: 'All seven availability days are required' });
 
-  if (req.user.role === 'provider') {
-    const owner = await query(`SELECT id FROM providers WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-    if (!owner.rows[0]) return res.status(403).json({ error: 'Not allowed' });
-  }
+  if (!(await canAccessProvider(req.user, req.params.id))) return res.status(404).json({ error: 'Provider not found' });
 
   await withTransaction(async (client) => {
     for (const item of availability) {

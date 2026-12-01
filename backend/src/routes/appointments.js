@@ -6,12 +6,13 @@ import { generateInvoicePdf, parseInvoiceAmount } from '../invoice.js';
 import { sendCommunicationEmail, sendInvoiceEmail } from '../mail.js';
 import { sendSms } from '../sms.js';
 import { sendPatientCommunication } from '../communications.js';
+import { accessibleProviderIds, canAccessProvider } from '../providerAccess.js';
 
 export const appointmentsRouter = Router();
 
 const activeStatuses = ['Booked', 'Confirmed', 'Arrived', 'Completed'];
 const validStatuses = new Set(['Booked', 'Confirmed', 'Arrived', 'Completed', 'Cancelled', 'No-show']);
-const ownsProviderRecord = (user, providerId) => user.role === 'admin' || String(providerId) === String(user.entityId || '');
+const ownsProviderRecord = (user, providerId, client) => canAccessProvider(user, providerId, client);
 
 function asyncHandler(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -266,13 +267,13 @@ function recurrenceDates(startDate,interval,unit,count,endDate){const result=[],
 function recurringInput(body){const input={patientId:String(body.patientId||''),providerId:String(body.providerId||''),locationId:String(body.locationId||''),startDate:String(body.startDate||''),endDate:String(body.endDate||''),appointmentTime:String(body.appointmentTime||''),durationMinutes:Number(body.durationMinutes),recurrenceInterval:Number(body.recurrenceInterval),recurrenceUnit:String(body.recurrenceUnit||''),occurrenceCount:Number(body.occurrenceCount),appointmentType:String(body.appointmentType||'').trim(),mode:String(body.mode||'').trim(),note:String(body.note||'').trim().slice(0,2000),intakeRequested:body.intakeRequested===true};if(!input.patientId||!input.providerId||!input.locationId||!/^\d{4}-\d{2}-\d{2}$/.test(input.startDate)||!/^\d{4}-\d{2}-\d{2}$/.test(input.endDate)||!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.appointmentTime)||!Number.isInteger(input.durationMinutes)||input.durationMinutes<15||input.durationMinutes>480||!Number.isInteger(input.recurrenceInterval)||input.recurrenceInterval<1||input.recurrenceInterval>52||!recurrenceUnits.has(input.recurrenceUnit)||!Number.isInteger(input.occurrenceCount)||input.occurrenceCount<2||input.occurrenceCount>104||!input.appointmentType||!input.mode)throw Object.assign(new Error('Complete all recurring booking fields with valid values'),{statusCode:400});if(input.startDate<new Date().toISOString().slice(0,10))throw Object.assign(new Error('Recurring bookings must start today or later'),{statusCode:400});if(input.endDate<input.startDate)throw Object.assign(new Error('Recurring booking end date must be on or after the start date'),{statusCode:400});if(recurrenceDates(input.startDate,input.recurrenceInterval,input.recurrenceUnit,input.occurrenceCount,input.endDate).length<2)throw Object.assign(new Error('End date must include at least two recurring appointments'),{statusCode:400});return input;}
 async function materializeRecurring(client,series,input){const occurrences=[];for(const [index,date] of recurrenceDates(input.startDate,input.recurrenceInterval,input.recurrenceUnit,input.occurrenceCount,input.endDate).entries()){let appointmentId=null,status='booked',reason=null;try{const locationId=await recurringLocation(client,input,date);const meetingUrl=isOnlineMode(input.mode)?createMeetingUrl():null;const saved=await client.query(`INSERT INTO appointments(provider_id,patient_id,location_id,appointment_date,appointment_time,duration_minutes,appointment_type,mode,note,intake_requested,meeting_url,recurring_series_id,recurring_occurrence_number) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,[input.providerId,input.patientId,locationId,date,input.appointmentTime,input.durationMinutes,input.appointmentType,input.mode,input.note||null,input.intakeRequested,meetingUrl,series.id,index+1]);appointmentId=saved.rows[0].id;}catch(error){if(error.statusCode!==409)throw error;status='conflict';reason=error.message;}const occurrence=(await client.query(`INSERT INTO recurring_booking_occurrences(series_id,occurrence_number,appointment_date,appointment_id,status,conflict_reason) VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,[series.id,index+1,date,appointmentId,status,reason])).rows[0];occurrences.push(occurrence);}return occurrences;}
 
-appointmentsRouter.get('/recurring',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{const result=await query(`SELECT s.*,pu.full_name patient_name,pru.full_name provider_name,l.name location_name,COALESCE(json_agg(json_build_object('id',o.id,'occurrenceNumber',o.occurrence_number,'appointmentDate',o.appointment_date::text,'appointmentId',o.appointment_id,'status',o.status,'conflictReason',o.conflict_reason) ORDER BY o.occurrence_number) FILTER(WHERE o.id IS NOT NULL),'[]') occurrences FROM recurring_booking_series s JOIN patients p ON p.id=s.patient_id JOIN app_users pu ON pu.id=p.user_id JOIN providers pr ON pr.id=s.provider_id JOIN app_users pru ON pru.id=pr.user_id JOIN locations l ON l.id=s.location_id LEFT JOIN recurring_booking_occurrences o ON o.series_id=s.id WHERE ($1::uuid IS NULL OR s.provider_id=$1) GROUP BY s.id,pu.full_name,pru.full_name,l.name ORDER BY s.created_at DESC`,[req.user.role==='provider'?req.user.entityId:null]);res.json({series:result.rows});}));
+appointmentsRouter.get('/recurring',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{const providerIds=await accessibleProviderIds(req.user);const result=await query(`SELECT s.*,pu.full_name patient_name,pru.full_name provider_name,l.name location_name,COALESCE(json_agg(json_build_object('id',o.id,'occurrenceNumber',o.occurrence_number,'appointmentDate',o.appointment_date::text,'appointmentId',o.appointment_id,'status',o.status,'conflictReason',o.conflict_reason) ORDER BY o.occurrence_number) FILTER(WHERE o.id IS NOT NULL),'[]') occurrences FROM recurring_booking_series s JOIN patients p ON p.id=s.patient_id JOIN app_users pu ON pu.id=p.user_id JOIN providers pr ON pr.id=s.provider_id JOIN app_users pru ON pru.id=pr.user_id JOIN locations l ON l.id=s.location_id LEFT JOIN recurring_booking_occurrences o ON o.series_id=s.id WHERE ($1::uuid[] IS NULL OR s.provider_id=ANY($1::uuid[])) GROUP BY s.id,pu.full_name,pru.full_name,l.name ORDER BY s.created_at DESC`,[providerIds]);res.json({series:result.rows});}));
 
-appointmentsRouter.post('/recurring',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{const input=recurringInput(req.body);if(!ownsProviderRecord(req.user,input.providerId))return res.status(403).json({error:'Providers can only create recurring bookings for themselves'});const result=await withTransaction(async client=>{if(req.user.role==='provider'&&!(await client.query(`SELECT 1 FROM appointments WHERE provider_id=$1 AND patient_id=$2 LIMIT 1`,[input.providerId,input.patientId])).rows[0])throw Object.assign(new Error('You may only create bookings for your own patients'),{statusCode:403});const series=(await client.query(`INSERT INTO recurring_booking_series(patient_id,provider_id,location_id,created_by_user_id,start_date,end_date,appointment_time,duration_minutes,recurrence_interval,recurrence_unit,occurrence_count,appointment_type,mode,note,intake_requested) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,[input.patientId,input.providerId,input.locationId,req.user.id,input.startDate,input.endDate,input.appointmentTime,input.durationMinutes,input.recurrenceInterval,input.recurrenceUnit,input.occurrenceCount,input.appointmentType,input.mode,input.note||null,input.intakeRequested])).rows[0];const occurrences=await materializeRecurring(client,series,input);await audit(client,req.user,'Created recurring booking series',null,{seriesId:series.id,endDate:input.endDate,booked:occurrences.filter(x=>x.status==='booked').length,conflicts:occurrences.filter(x=>x.status==='conflict').length});return {series,occurrences};});res.status(201).json(result);}));
+appointmentsRouter.post('/recurring',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{const input=recurringInput(req.body);if(!(await ownsProviderRecord(req.user,input.providerId)))return res.status(403).json({error:'You can only create recurring bookings for assigned providers'});const result=await withTransaction(async client=>{if(req.user.role==='provider'&&!(await client.query(`SELECT 1 FROM appointments WHERE provider_id=$1 AND patient_id=$2 LIMIT 1`,[input.providerId,input.patientId])).rows[0])throw Object.assign(new Error('You may only create bookings for your own patients'),{statusCode:403});const series=(await client.query(`INSERT INTO recurring_booking_series(patient_id,provider_id,location_id,created_by_user_id,start_date,end_date,appointment_time,duration_minutes,recurrence_interval,recurrence_unit,occurrence_count,appointment_type,mode,note,intake_requested) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING *`,[input.patientId,input.providerId,input.locationId,req.user.id,input.startDate,input.endDate,input.appointmentTime,input.durationMinutes,input.recurrenceInterval,input.recurrenceUnit,input.occurrenceCount,input.appointmentType,input.mode,input.note||null,input.intakeRequested])).rows[0];const occurrences=await materializeRecurring(client,series,input);await audit(client,req.user,'Created recurring booking series',null,{seriesId:series.id,endDate:input.endDate,booked:occurrences.filter(x=>x.status==='booked').length,conflicts:occurrences.filter(x=>x.status==='conflict').length});return {series,occurrences};});res.status(201).json(result);}));
 
-appointmentsRouter.patch('/recurring/:id',authRequired(['admin']),asyncHandler(async(req,res)=>{const input=recurringInput(req.body);const result=await withTransaction(async client=>{const current=(await client.query(`SELECT * FROM recurring_booking_series WHERE id=$1 FOR UPDATE`,[req.params.id])).rows[0];if(!current)throw Object.assign(new Error('Recurring booking series not found'),{statusCode:404});await client.query(`UPDATE appointments SET status='Cancelled',updated_at=now() WHERE recurring_series_id=$1 AND appointment_date>=CURRENT_DATE AND status IN('Booked','Confirmed')`,[current.id]);await client.query(`DELETE FROM recurring_booking_occurrences WHERE series_id=$1`,[current.id]);const series=(await client.query(`UPDATE recurring_booking_series SET patient_id=$2,provider_id=$3,location_id=$4,start_date=$5,end_date=$6,appointment_time=$7,duration_minutes=$8,recurrence_interval=$9,recurrence_unit=$10,occurrence_count=$11,appointment_type=$12,mode=$13,note=$14,intake_requested=$15,updated_at=now() WHERE id=$1 RETURNING *`,[current.id,input.patientId,input.providerId,input.locationId,input.startDate,input.endDate,input.appointmentTime,input.durationMinutes,input.recurrenceInterval,input.recurrenceUnit,input.occurrenceCount,input.appointmentType,input.mode,input.note||null,input.intakeRequested])).rows[0];const occurrences=await materializeRecurring(client,series,input);await audit(client,req.user,'Edited recurring booking series',null,{seriesId:series.id,endDate:input.endDate,booked:occurrences.filter(x=>x.status==='booked').length,conflicts:occurrences.filter(x=>x.status==='conflict').length});return {series,occurrences};});res.json(result);}));
+appointmentsRouter.patch('/recurring/:id',authRequired(['admin','provider_manager']),asyncHandler(async(req,res)=>{const input=recurringInput(req.body);const result=await withTransaction(async client=>{const current=(await client.query(`SELECT * FROM recurring_booking_series WHERE id=$1 FOR UPDATE`,[req.params.id])).rows[0];if(!current||!(await canAccessProvider(req.user,current.provider_id,client))||!(await canAccessProvider(req.user,input.providerId,client)))throw Object.assign(new Error('Recurring booking series not found'),{statusCode:404});await client.query(`UPDATE appointments SET status='Cancelled',updated_at=now() WHERE recurring_series_id=$1 AND appointment_date>=CURRENT_DATE AND status IN('Booked','Confirmed')`,[current.id]);await client.query(`DELETE FROM recurring_booking_occurrences WHERE series_id=$1`,[current.id]);const series=(await client.query(`UPDATE recurring_booking_series SET patient_id=$2,provider_id=$3,location_id=$4,start_date=$5,end_date=$6,appointment_time=$7,duration_minutes=$8,recurrence_interval=$9,recurrence_unit=$10,occurrence_count=$11,appointment_type=$12,mode=$13,note=$14,intake_requested=$15,updated_at=now() WHERE id=$1 RETURNING *`,[current.id,input.patientId,input.providerId,input.locationId,input.startDate,input.endDate,input.appointmentTime,input.durationMinutes,input.recurrenceInterval,input.recurrenceUnit,input.occurrenceCount,input.appointmentType,input.mode,input.note||null,input.intakeRequested])).rows[0];const occurrences=await materializeRecurring(client,series,input);await audit(client,req.user,'Edited recurring booking series',null,{seriesId:series.id,endDate:input.endDate,booked:occurrences.filter(x=>x.status==='booked').length,conflicts:occurrences.filter(x=>x.status==='conflict').length});return {series,occurrences};});res.json(result);}));
 
-appointmentsRouter.delete('/recurring/:id',authRequired(['admin']),asyncHandler(async(req,res)=>{await withTransaction(async client=>{const current=(await client.query(`SELECT id FROM recurring_booking_series WHERE id=$1 FOR UPDATE`,[req.params.id])).rows[0];if(!current)throw Object.assign(new Error('Recurring booking series not found'),{statusCode:404});await client.query(`UPDATE appointments SET status='Cancelled',updated_at=now() WHERE recurring_series_id=$1 AND appointment_date>=CURRENT_DATE AND status IN('Booked','Confirmed')`,[current.id]);await client.query(`DELETE FROM recurring_booking_series WHERE id=$1`,[current.id]);await audit(client,req.user,'Deleted recurring booking series',null,{seriesId:current.id});});res.status(204).end();}));
+appointmentsRouter.delete('/recurring/:id',authRequired(['admin','provider_manager']),asyncHandler(async(req,res)=>{await withTransaction(async client=>{const current=(await client.query(`SELECT id,provider_id FROM recurring_booking_series WHERE id=$1 FOR UPDATE`,[req.params.id])).rows[0];if(!current||!(await canAccessProvider(req.user,current.provider_id,client)))throw Object.assign(new Error('Recurring booking series not found'),{statusCode:404});await client.query(`UPDATE appointments SET status='Cancelled',updated_at=now() WHERE recurring_series_id=$1 AND appointment_date>=CURRENT_DATE AND status IN('Booked','Confirmed')`,[current.id]);await client.query(`DELETE FROM recurring_booking_series WHERE id=$1`,[current.id]);await audit(client,req.user,'Deleted recurring booking series',null,{seriesId:current.id});});res.status(204).end();}));
 
 appointmentsRouter.get('/', authRequired(), asyncHandler(async (req, res) => {
   await query(`UPDATE invoices SET status='Overdue',updated_at=now() WHERE status='Issued' AND outstanding_balance>0 AND due_at<now()`);
@@ -285,6 +286,9 @@ appointmentsRouter.get('/', authRequired(), asyncHandler(async (req, res) => {
   } else if (req.user.role === 'patient') {
     params.push(req.user.id);
     where.push(`pat.user_id = $${params.length}`);
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    where.push(`EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=a.provider_id AND pma.user_id=$${params.length})`);
   }
 
   if (req.query.providerId) {
@@ -384,7 +388,7 @@ appointmentsRouter.get('/', authRequired(), asyncHandler(async (req, res) => {
   res.json({ appointments: result.rows });
 }));
 
-appointmentsRouter.post('/', authRequired(['patient', 'provider', 'admin']), asyncHandler(async (req, res) => {
+appointmentsRouter.post('/', authRequired(['patient', 'provider', 'provider_manager', 'admin']), asyncHandler(async (req, res) => {
   const { providerId, patientId, locationId, appointmentDate, appointmentTime, durationMinutes = 60, appointmentType, mode, note, intakeRequested = false } = req.body;
   const bookingDuration = Number(durationMinutes);
   if (!Number.isInteger(bookingDuration) || bookingDuration < 15 || bookingDuration > 480) {
@@ -400,6 +404,8 @@ appointmentsRouter.post('/', authRequired(['patient', 'provider', 'admin']), asy
     if (!provider.rows[0] || provider.rows[0].id !== providerId) return res.status(403).json({ error: 'Providers can only create bookings for themselves' });
     const patientAccess = await query(`SELECT 1 FROM appointments WHERE provider_id = $1 AND patient_id = $2 LIMIT 1`, [providerId, effectivePatientId]);
     if (!patientAccess.rows[0]) return res.status(403).json({ error: 'You may only create bookings for your own patients' });
+  } else if (req.user.role === 'provider_manager' && !(await canAccessProvider(req.user, providerId))) {
+    return res.status(404).json({ error: 'Provider not found' });
   }
 
   if (!providerId || !effectivePatientId || !appointmentDate || !appointmentTime || !appointmentType || !mode) {
@@ -427,7 +433,7 @@ appointmentsRouter.post('/', authRequired(['patient', 'provider', 'admin']), asy
   void notifyProvider(appointment.id, 'booked');
 }));
 
-appointmentsRouter.patch('/:id/reschedule', authRequired(['admin', 'provider', 'patient']), asyncHandler(async (req, res) => {
+appointmentsRouter.patch('/:id/reschedule', authRequired(['admin', 'provider', 'provider_manager', 'patient']), asyncHandler(async (req, res) => {
   const { appointmentDate, appointmentTime } = req.body;
   if (!appointmentDate || !appointmentTime) return res.status(400).json({ error: 'New date and time are required' });
   if (isPast(appointmentDate, appointmentTime)) return res.status(400).json({ error: 'Past dates and times cannot be booked' });
@@ -437,6 +443,8 @@ appointmentsRouter.patch('/:id/reschedule', authRequired(['admin', 'provider', '
       ? ''
       : req.user.role === 'provider'
         ? 'AND EXISTS (SELECT 1 FROM providers p WHERE p.id = appointments.provider_id AND p.user_id = $2)'
+        : req.user.role === 'provider_manager'
+          ? 'AND EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=appointments.provider_id AND pma.user_id=$2)'
         : 'AND EXISTS (SELECT 1 FROM patients p WHERE p.id = appointments.patient_id AND p.user_id = $2)';
     const current = await client.query(
       `SELECT * FROM appointments WHERE id = $1 ${access} FOR UPDATE`,
@@ -477,7 +485,7 @@ appointmentsRouter.patch('/:id/reschedule', authRequired(['admin', 'provider', '
   void notifyProvider(appointment.id, 'rescheduled');
 }));
 
-appointmentsRouter.patch('/:id/edit', authRequired(['admin', 'provider']), asyncHandler(async (req, res) => {
+appointmentsRouter.patch('/:id/edit', authRequired(['admin', 'provider', 'provider_manager']), asyncHandler(async (req, res) => {
   const { patientId, providerId, locationId, appointmentDate, appointmentTime, durationMinutes, appointmentType, mode, note, intakeRequested } = req.body;
   if (!patientId || !providerId || !locationId || !appointmentDate || !appointmentTime || !appointmentType || !mode) {
     return res.status(400).json({ error: 'Complete all required booking details' });
@@ -494,7 +502,7 @@ appointmentsRouter.patch('/:id/edit', authRequired(['admin', 'provider']), async
       error.statusCode = 404;
       throw error;
     }
-    if (!ownsProviderRecord(req.user, current.rows[0].provider_id) || !ownsProviderRecord(req.user, providerId)) {
+    if (!(await ownsProviderRecord(req.user, current.rows[0].provider_id, client)) || !(await ownsProviderRecord(req.user, providerId, client))) {
       const error = new Error('Appointment not found');
       error.statusCode = 404;
       throw error;
@@ -549,7 +557,7 @@ appointmentsRouter.patch('/:id/edit', authRequired(['admin', 'provider']), async
   res.json({ appointment });
 }));
 
-appointmentsRouter.patch('/:id/status', authRequired(['admin', 'provider', 'patient']), asyncHandler(async (req, res) => {
+appointmentsRouter.patch('/:id/status', authRequired(['admin', 'provider', 'provider_manager', 'patient']), asyncHandler(async (req, res) => {
   const status = String(req.body.status || '');
   if (!validStatuses.has(status)) return res.status(400).json({ error: 'Invalid status' });
   if (req.user.role === 'patient' && status !== 'Cancelled') return res.status(403).json({ error: 'Patients can only cancel their own appointments' });
@@ -560,6 +568,9 @@ appointmentsRouter.patch('/:id/status', authRequired(['admin', 'provider', 'pati
   if (req.user.role === 'provider') {
     params.push(req.user.id);
     access = `AND EXISTS (SELECT 1 FROM providers p WHERE p.id = appointments.provider_id AND p.user_id = $${params.length})`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    access = `AND EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=appointments.provider_id AND pma.user_id=$${params.length})`;
   } else if (req.user.role === 'patient') {
     params.push(req.user.id);
     access = `AND EXISTS (SELECT 1 FROM patients p WHERE p.id = appointments.patient_id AND p.user_id = $${params.length})`;
@@ -661,7 +672,7 @@ appointmentsRouter.patch('/:id/status', authRequired(['admin', 'provider', 'pati
   if (status === 'Cancelled' || status === 'No-show') void notifyWaitingListMatches(appointment.id, req.user);
 }));
 
-appointmentsRouter.delete('/:id', authRequired(['admin', 'provider']), asyncHandler(async (req, res) => {
+appointmentsRouter.delete('/:id', authRequired(['admin', 'provider', 'provider_manager']), asyncHandler(async (req, res) => {
   await withTransaction(async (client) => {
     const appointment = await client.query(`SELECT id,provider_id FROM appointments WHERE id = $1 FOR UPDATE`, [req.params.id]);
     if (!appointment.rows[0]) {
@@ -669,7 +680,7 @@ appointmentsRouter.delete('/:id', authRequired(['admin', 'provider']), asyncHand
       error.statusCode = 404;
       throw error;
     }
-    if (!ownsProviderRecord(req.user, appointment.rows[0].provider_id)) {
+    if (!(await ownsProviderRecord(req.user, appointment.rows[0].provider_id, client))) {
       const error = new Error('Appointment not found');
       error.statusCode = 404;
       throw error;
@@ -728,10 +739,10 @@ function formatInvoiceTime(value) {
   return match ? match[1] : String(value || '');
 }
 
-appointmentsRouter.get('/:id/invoice', authRequired(['admin', 'provider']), asyncHandler(async (req, res) => {
+appointmentsRouter.get('/:id/invoice', authRequired(['admin', 'provider', 'provider_manager']), asyncHandler(async (req, res) => {
   const appointment = await loadInvoiceData(req.params.id);
   if (!appointment) return res.status(404).json({ error: 'Appointment not found' });
-  if (!ownsProviderRecord(req.user, appointment.provider_id)) return res.status(404).json({ error: 'Appointment not found' });
+  if (!(await ownsProviderRecord(req.user, appointment.provider_id))) return res.status(404).json({ error: 'Appointment not found' });
   res.json({
     appointmentId: appointment.id,
     appointment: {
@@ -752,13 +763,13 @@ appointmentsRouter.get('/:id/invoice', authRequired(['admin', 'provider']), asyn
   });
 }));
 
-appointmentsRouter.get('/:id/invoice/pdf', authRequired(['admin', 'provider']), asyncHandler(async (req, res) => {
+appointmentsRouter.get('/:id/invoice/pdf', authRequired(['admin', 'provider', 'provider_manager']), asyncHandler(async (req, res) => {
   const amount = parseInvoiceAmount(req.query.amount);
   if (!amount) return res.status(400).json({ error: 'A valid invoice amount is required' });
 
   const appointment = await loadInvoiceData(req.params.id);
   if (!appointment) return res.status(404).json({ error: 'Appointment not found' });
-  if (!ownsProviderRecord(req.user, appointment.provider_id)) return res.status(404).json({ error: 'Appointment not found' });
+  if (!(await ownsProviderRecord(req.user, appointment.provider_id))) return res.status(404).json({ error: 'Appointment not found' });
 
   let pdf;
   try {
@@ -773,13 +784,13 @@ appointmentsRouter.get('/:id/invoice/pdf', authRequired(['admin', 'provider']), 
   res.send(pdf);
 }));
 
-appointmentsRouter.post('/:id/invoice/email', authRequired(['admin', 'provider']), asyncHandler(async (req, res) => {
+appointmentsRouter.post('/:id/invoice/email', authRequired(['admin', 'provider', 'provider_manager']), asyncHandler(async (req, res) => {
   const amount = parseInvoiceAmount(req.body.amount);
   if (!amount) return res.status(400).json({ error: 'A valid invoice amount is required' });
 
   const appointment = await loadInvoiceData(req.params.id);
   if (!appointment) return res.status(404).json({ error: 'Appointment not found' });
-  if (!ownsProviderRecord(req.user, appointment.provider_id)) return res.status(404).json({ error: 'Appointment not found' });
+  if (!(await ownsProviderRecord(req.user, appointment.provider_id))) return res.status(404).json({ error: 'Appointment not found' });
 
   const patientEmail = String(appointment.patient_email || '').trim();
   if (!patientEmailPattern.test(patientEmail)) {

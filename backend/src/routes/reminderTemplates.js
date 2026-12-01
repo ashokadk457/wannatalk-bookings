@@ -3,7 +3,7 @@ import { query } from '../db.js';
 import { authRequired } from '../middleware/authRequired.js';
 
 export const reminderTemplatesRouter = Router();
-reminderTemplatesRouter.use(authRequired(['admin', 'provider']));
+reminderTemplatesRouter.use(authRequired(['admin', 'provider', 'provider_manager']));
 reminderTemplatesRouter.get('/', async (req, res, next) => {
   try {
     const result = await query('SELECT id, name, language, channel, subject, message FROM reminder_templates WHERE owner_user_id = $1 ORDER BY name', [req.user.id]);

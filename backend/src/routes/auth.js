@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Router } from 'express';
 import { query, withTransaction } from '../db.js';
 import { envNumber } from '../env.js';
-import { publicUser, shouldExtendLogin, signToken, verifyToken } from '../auth.js';
+import { publicUser, shouldExtendLogin, signPasswordChangeToken, signToken, verifyToken } from '../auth.js';
 import { sendPasswordResetEmail } from '../mail.js';
 import { authRequired } from '../middleware/authRequired.js';
 import {
@@ -16,7 +16,7 @@ import {
 
 export const authRouter = Router();
 
-const roleMap = new Set(['admin', 'provider', 'patient']);
+const roleMap = new Set(['admin', 'provider_manager', 'provider', 'patient']);
 const patientTitles = new Set(['Mr.', 'Mrs.', 'Ms.', 'Miss', 'Dr.', 'Prof.', 'Mx.']);
 const otpMethods = new Set(['email', 'sms']);
 const preferredContacts = new Set(['Email', 'SMS', 'Both']);
@@ -104,7 +104,7 @@ authRouter.post('/register', registrationRateLimit, async (req, res, next) => {
   if (!roleMap.has(role) || !fullName || !/^\S+@\S+\.\S+$/.test(email)) {
     return res.status(400).json({ error: 'Valid name, email and account type are required' });
   }
-  if (role === 'admin') return res.status(403).json({ error: 'Administrator accounts cannot be registered publicly' });
+  if (role === 'admin' || role === 'provider_manager') return res.status(403).json({ error: 'This account type cannot be registered publicly' });
   if (password.length < 8 || password.length > 128) {
     return res.status(400).json({ error: 'Password must be between 8 and 128 characters' });
   }
@@ -348,7 +348,8 @@ authRouter.post('/reset-password', passwordResetRateLimit, async (req, res, next
 
       await client.query(
         `UPDATE app_users
-         SET password_hash = $1, auth_version = auth_version + 1, updated_at = now()
+         SET password_hash = $1, must_change_password=false, temporary_password_expires_at=null,
+             auth_version = auth_version + 1, updated_at = now()
          WHERE id = $2`,
         [passwordHash, user.id]
       );
@@ -396,6 +397,7 @@ authRouter.post('/login', loginRateLimit, async (req, res, next) => {
     const result = await query(
       `SELECT u.id, u.full_name, u.email, u.mobile, u.password_hash, u.role, u.auth_version,
               u.preferred_contact, u.is_active, u.registration_status, u.registration_verification_required,
+              u.must_change_password,u.temporary_password_expires_at,
               COALESCE(p.id, pat.id) AS entity_id
        FROM app_users u
        LEFT JOIN providers p ON p.user_id = u.id
@@ -410,6 +412,12 @@ authRouter.post('/login', loginRateLimit, async (req, res, next) => {
 
     const ok = await bcrypt.compare(password, user.password_hash);
     if (!ok) return res.status(401).json({ error: 'Incorrect login details' });
+    if (user.must_change_password) {
+      if (!user.temporary_password_expires_at || new Date(user.temporary_password_expires_at) <= new Date()) {
+        return res.status(403).json({ error: 'Your temporary password has expired. Ask a Super Admin to create a new invitation.' });
+      }
+      return res.json({ mustChangePassword: true, passwordChangeToken: signPasswordChangeToken(user) });
+    }
     if (user.registration_verification_required) {
       const challenge = await createMfaChallenge({
         user,
@@ -436,6 +444,46 @@ authRouter.post('/login', loginRateLimit, async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+authRouter.post('/change-temporary-password', loginRateLimit, async (req, res, next) => {
+  const changeToken = String(req.body.passwordChangeToken || '');
+  const password = String(req.body.password || '');
+  const confirmPassword = String(req.body.confirmPassword || '');
+  if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match' });
+  if (password.length < 8 || password.length > 128) return res.status(400).json({ error: 'Password must be between 8 and 128 characters' });
+  let claims;
+  try {
+    claims = verifyToken(changeToken);
+  } catch {
+    return res.status(400).json({ error: 'This password-change request is invalid or expired' });
+  }
+  if (claims.purpose !== 'temporary-password-change') return res.status(400).json({ error: 'Invalid password-change request' });
+  try {
+    const user = await withTransaction(async (client) => {
+      const current = await client.query(
+        `SELECT id,full_name,email,mobile,role,auth_version,preferred_contact,is_active,must_change_password,password_hash
+         FROM app_users WHERE id=$1 AND is_active=true FOR UPDATE`, [claims.id],
+      );
+      const account = current.rows[0];
+      if (!account || !account.must_change_password || Number(account.auth_version) !== Number(claims.authVersion || 0)) {
+        throw Object.assign(new Error('This password-change request is no longer valid'), { statusCode: 400 });
+      }
+      if (await bcrypt.compare(password, account.password_hash)) {
+        throw Object.assign(new Error('Choose a password different from the temporary password'), { statusCode: 400 });
+      }
+      const passwordHash = await bcrypt.hash(password, 12);
+      const updated = await client.query(
+        `UPDATE app_users SET password_hash=$1,must_change_password=false,temporary_password_expires_at=null,
+          auth_version=auth_version+1,updated_at=now() WHERE id=$2
+         RETURNING id,full_name,email,mobile,role,auth_version,preferred_contact,is_active,must_change_password`,
+        [passwordHash, account.id],
+      );
+      await client.query(`INSERT INTO audit_logs(user_id,user_name,user_role,action,details) VALUES($1,$2,$3,'Changed temporary password','{}'::jsonb)`, [account.id, account.full_name, account.role]);
+      return updated.rows[0];
+    });
+    res.json({ token: signToken(user), user: publicUser(user), status: 'approved' });
+  } catch (error) { next(error); }
 });
 
 authRouter.post('/mfa/send', async (req, res, next) => {
@@ -473,7 +521,7 @@ authRouter.post('/mfa/verify', async (req, res, next) => {
 
 authRouter.get('/me', authRequired(), async (req, res) => {
   const result = await query(
-    `SELECT u.id, u.full_name, u.email, u.mobile, u.role, u.preferred_contact,
+    `SELECT u.id, u.full_name, u.email, u.mobile, u.role, u.preferred_contact,u.must_change_password,
             u.is_active, COALESCE(p.id, pat.id) AS entity_id
      FROM app_users u
      LEFT JOIN providers p ON p.user_id = u.id

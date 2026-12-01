@@ -170,11 +170,11 @@ export default function ProviderBillingProfilesPage() {
     <section>
       <Heading
         title={user?.role === 'provider' ? 'Billing and bank details' : 'Provider billing profiles'}
-        subtitle={user?.role === 'provider' ? 'Maintain the issuer, banking, branding and invoice settings for your practice.' : 'Maintain the legal issuer, banking, branding and invoice settings used for each provider or practice.'}
+        subtitle={user?.role === 'provider' ? 'Maintain the issuer, banking, branding and invoice settings for your practice.' : 'Maintain billing settings for the providers assigned to your account.'}
       />
       <BillingNav />
       <div className="billing-profile-layout">
-        {user?.role === 'admin' && <Card className="billing-provider-list">
+        {user?.role !== 'provider' && <Card className="billing-provider-list">
           <Field label="Find provider">
             <input
               type="search"

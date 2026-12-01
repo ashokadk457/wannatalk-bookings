@@ -229,7 +229,7 @@ export default function MessagesPage({
                 ) : (
                   <PatientSelect value={patientId} onChange={setPatient} />
                 )}
-                {user?.role === 'admin' && (
+                {(user?.role === 'admin' || user?.role === 'provider_manager') && (
                   <ProviderSelect value={providerId} onChange={setProvider} optional />
                 )}
                 {appointmentMode ? (

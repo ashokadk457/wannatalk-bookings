@@ -587,7 +587,7 @@ export default function InvoicesPage() {
                     ))}
                   </select>
                 </Field>
-                {user?.role === 'admin' && <Field label="Provider">
+                {user?.role !== 'provider' && <Field label="Provider">
                   <select value={provider} onChange={(e) => setProvider(e.target.value)}>
                     <option>All</option>
                     {providers.map((x) => (
@@ -632,7 +632,7 @@ export default function InvoicesPage() {
                           <th>Invoice no</th>
                           <th>Date issued</th>
                           <th>Patient / party</th>
-                          {user?.role === 'admin' && <th>Provider</th>}
+                          {user?.role !== 'provider' && <th>Provider</th>}
                           <th>Appointment</th>
                           <th>Service</th>
                           <th>Amount</th>
@@ -657,7 +657,7 @@ export default function InvoicesPage() {
                                 <div className="sub">Patient: {x.patient_name}</div>
                               )}
                             </td>
-                            {user?.role === 'admin' && <td>{x.provider_name}</td>}
+                            {user?.role !== 'provider' && <td>{x.provider_name}</td>}
                             <td>
                               {x.appointment_date || '—'}
                               {x.appointment_time && (

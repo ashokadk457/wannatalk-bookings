@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { query, withTransaction } from '../db.js';
 import { cleanChannels, sendPatientCommunication } from '../communications.js';
 import { authRequired } from '../middleware/authRequired.js';
+import { canAccessProvider } from '../providerAccess.js';
 
 export const followUpsRouter = Router();
 
@@ -51,12 +52,15 @@ async function providerOwnsPatient(providerId, patientId) {
   return Boolean(result.rows[0]);
 }
 
-followUpsRouter.get('/', authRequired(['admin', 'provider']), async (req, res) => {
+followUpsRouter.get('/', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const params = [];
   let where = '';
   if (req.user.role === 'provider') {
     params.push(req.user.id);
     where = `WHERE pro.user_id = $1`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    where = `WHERE EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=f.provider_id AND pma.user_id=$1)`;
   }
   const result = await query(
     `SELECT f.*, pu.full_name AS patient_name, pu.email AS patient_email, pu.mobile AS patient_mobile,
@@ -73,7 +77,7 @@ followUpsRouter.get('/', authRequired(['admin', 'provider']), async (req, res) =
   res.json({ followUps: result.rows });
 });
 
-followUpsRouter.post('/', authRequired(['admin', 'provider']), async (req, res) => {
+followUpsRouter.post('/', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const patientId = String(req.body.patientId || '');
   let providerId = String(req.body.providerId || '');
   const appointmentId = String(req.body.appointmentId || '') || null;
@@ -86,6 +90,7 @@ followUpsRouter.post('/', authRequired(['admin', 'provider']), async (req, res) 
     providerId = await ownProviderId(req.user.id);
     if (!providerId || !(await providerOwnsPatient(providerId, patientId))) return res.status(403).json({ error: 'You may only create follow-ups for your own patients' });
   }
+  if (req.user.role === 'provider_manager' && !(await canAccessProvider(req.user, providerId))) return res.status(404).json({ error: 'Provider not found' });
   if (!patientId || !providerId || Number.isNaN(dueAt.getTime())) return res.status(400).json({ error: 'Patient, provider, follow-up date, and time are required' });
   if (appointmentId) {
     const appointment = await query(
@@ -108,7 +113,7 @@ followUpsRouter.post('/', authRequired(['admin', 'provider']), async (req, res) 
   res.status(201).json({ followUp: result.rows[0] });
 });
 
-followUpsRouter.patch('/:id/status', authRequired(['admin', 'provider']), async (req, res) => {
+followUpsRouter.patch('/:id/status', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const status = String(req.body.status || '');
   if (!['open', 'completed', 'cancelled'].includes(status)) return res.status(400).json({ error: 'Invalid follow-up status' });
   const params = [status, req.params.id];
@@ -116,6 +121,9 @@ followUpsRouter.patch('/:id/status', authRequired(['admin', 'provider']), async 
   if (req.user.role === 'provider') {
     params.push(req.user.id);
     access = `AND EXISTS (SELECT 1 FROM providers p WHERE p.id = follow_ups.provider_id AND p.user_id = $3)`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    access = `AND EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=follow_ups.provider_id AND pma.user_id=$3)`;
   }
   const result = await query(
     `UPDATE follow_ups SET status = $1, completed_at = CASE WHEN $1 = 'completed' THEN now() ELSE NULL END,
@@ -129,12 +137,16 @@ followUpsRouter.patch('/:id/status', authRequired(['admin', 'provider']), async 
   res.json({ followUp: result.rows[0] });
 });
 
-followUpsRouter.delete('/:id', authRequired(['admin', 'provider']), async (req, res, next) => {
+followUpsRouter.delete('/:id', authRequired(['admin', 'provider', 'provider_manager']), async (req, res, next) => {
   try {
     const deleted = await withTransaction(async (client) => {
       const result = await client.query(
-        `DELETE FROM follow_ups WHERE id = $1 AND ($2::uuid IS NULL OR provider_id=$2) RETURNING id, patient_id, provider_id`,
-        [req.params.id, req.user.role === 'provider' ? req.user.entityId : null]
+        `DELETE FROM follow_ups WHERE id = $1 AND (
+          $2::text='admin' OR
+          ($2::text='provider' AND EXISTS(SELECT 1 FROM providers p WHERE p.id=follow_ups.provider_id AND p.user_id=$3)) OR
+          ($2::text='provider_manager' AND EXISTS(SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=follow_ups.provider_id AND pma.user_id=$3))
+        ) RETURNING id, patient_id, provider_id`,
+        [req.params.id, req.user.role, req.user.id]
       );
       const followUp = result.rows[0];
       if (!followUp) return false;
@@ -152,12 +164,15 @@ followUpsRouter.delete('/:id', authRequired(['admin', 'provider']), async (req, 
   }
 });
 
-followUpsRouter.post('/:id/send', authRequired(['admin', 'provider']), async (req, res) => {
+followUpsRouter.post('/:id/send', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const params = [req.params.id];
   let access = '';
   if (req.user.role === 'provider') {
     params.push(req.user.id);
     access = `AND pro.user_id = $2`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    access = `AND EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=f.provider_id AND pma.user_id=$2)`;
   }
   const followUpResult = await query(
     `SELECT f.*, pu.full_name AS patient_name

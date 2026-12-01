@@ -1,4 +1,4 @@
-export type Role = 'patient' | 'provider' | 'admin';
+export type Role = 'patient' | 'provider' | 'provider_manager' | 'admin';
 export type Status = 'Booked' | 'Confirmed' | 'Arrived' | 'Completed' | 'Cancelled' | 'No-show';
 export const statuses: Status[] = [
   'Booked',
@@ -17,6 +17,7 @@ export interface User {
   entityId: string | null;
   preferredContact: string | null;
   isActive: boolean;
+  mustChangePassword?: boolean;
 }
 export interface Availability {
   day_of_week: number;
@@ -225,6 +226,8 @@ export interface RegistrationResult {
 }
 export interface LoginResult extends RegistrationResult {
   mfaRequired?: boolean;
+  mustChangePassword?: boolean;
+  passwordChangeToken?: string;
 }
 export interface FollowUp {
   id: string;

@@ -299,8 +299,8 @@ export default function DashboardPage() {
             </Card>
             <Card title="Quick actions">
               <div className="quick-list">
-                <Link className="btn" to={`/${user?.role}/followups`}>
-                  View follow-ups
+                <Link className="btn" to={`/${user?.role}/${user?.role === 'provider_manager' ? 'appointments' : 'followups'}`}>
+                  {user?.role === 'provider_manager' ? 'View appointments' : 'View follow-ups'}
                 </Link>
                 <Link className="btn secondary" to={`/${user?.role}/patients`}>
                   View patients

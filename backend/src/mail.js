@@ -85,6 +85,16 @@ export async function sendPasswordResetEmail({ email, fullName, token, expiresMi
   });
 }
 
+export async function sendProviderManagerCredentialsEmail({ email, fullName, temporaryPassword }) {
+  const loginUrl = `${appBaseUrl}/provider-login`;
+  const safeName = escapeHtml(fullName || 'Provider manager');
+  const safePassword = escapeHtml(temporaryPassword);
+  const subject = 'Your WannaTalk provider manager account';
+  const text = [`Hello ${fullName},`, '', 'Your provider manager account is ready.', `Login: ${loginUrl}`, `Email: ${email}`, `Temporary password: ${temporaryPassword}`, '', 'This temporary password expires in 72 hours. You must change it when you first sign in.'].join('\n');
+  const html = `<!doctype html><html><body style="font-family:Arial,sans-serif;color:#163d2b;background:#f2f8f4;padding:24px"><div style="max-width:600px;margin:auto;background:white;padding:32px;border-radius:16px"><h1 style="color:#064d2f">Your provider manager account</h1><p>Hello ${safeName},</p><p>Your WannaTalk account is ready. It can access only the providers assigned to you.</p><p><a href="${loginUrl}" style="display:inline-block;padding:12px 20px;background:#087a45;color:white;text-decoration:none;border-radius:10px">Provider manager login</a></p><p><strong>Email:</strong> ${escapeHtml(email)}<br><strong>Temporary password:</strong> <code>${safePassword}</code></p><p>This password expires in 72 hours. You will be asked to create a new password on first login.</p></div></body></html>`;
+  return transporter().sendMail({ from: mailFrom, replyTo: mailReplyTo, to: email, subject, text, html });
+}
+
 export async function sendOtpEmail({ email, fullName, code, expiresMinutes }) {
   const safeName = escapeHtml(fullName || 'WannaTalk user');
   const safeCode = escapeHtml(code);

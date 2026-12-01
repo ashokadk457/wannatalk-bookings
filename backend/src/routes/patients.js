@@ -84,6 +84,13 @@ patientsRouter.get('/', authRequired(), async (req, res) => {
       JOIN providers pro ON pro.id = a.provider_id
       WHERE a.patient_id = pat.id AND pro.user_id = $1
     )`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    where = `WHERE EXISTS (
+      SELECT 1 FROM appointments a
+      JOIN provider_manager_assignments pma ON pma.provider_id=a.provider_id
+      WHERE a.patient_id=pat.id AND pma.user_id=$1
+    )`;
   }
 
   const result = await query(

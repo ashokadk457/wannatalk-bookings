@@ -54,6 +54,7 @@ export default function AuthPage() {
   const [resetToken, setResetToken] = useState(
     () => new URLSearchParams(window.location.hash.slice(1)).get('reset') || '',
   );
+  const [passwordChangeToken, setPasswordChangeToken] = useState('');
   const [role, setRole] = useState<Role | null>(null),
     [mode, setMode] = useState<'login' | 'register' | 'forgot'>('login');
   const [email, setEmail] = useState(''),
@@ -67,6 +68,9 @@ export default function AuthPage() {
       logout();
     }
   }, []);
+  useEffect(() => {
+    if (location.pathname === '/provider-login' && !user) setRole('provider_manager');
+  }, [location.pathname, user]);
   if (user && !resetToken) {
     const from = (location.state as { from?: string } | null)?.from;
     return (
@@ -95,7 +99,18 @@ export default function AuthPage() {
     await run(async () => {
       const result = await login(email.trim(), password, role);
       setPassword('');
-      if (result.mfaRequired || result.verificationRequired) await handleResult(result);
+      if (result.mustChangePassword && result.passwordChangeToken) setPasswordChangeToken(result.passwordChangeToken);
+      else if (result.mfaRequired || result.verificationRequired) await handleResult(result);
+    });
+    setBusy(false);
+  }
+  async function changeTemporaryPassword(e: FormEvent) {
+    e.preventDefault();
+    if (password !== confirmPassword) return notify('Passwords do not match');
+    setBusy(true);
+    await run(async () => {
+      const result = await mutate<RegistrationResult>('/auth/change-temporary-password', 'POST', { passwordChangeToken, password, confirmPassword });
+      if (result.token && result.user) await acceptSession(result.token, result.user);
     });
     setBusy(false);
   }
@@ -160,7 +175,15 @@ export default function AuthPage() {
           </div>
         </aside>
         <section className="auth-panel wt-content">
-          {resetToken ? (
+          {passwordChangeToken ? (
+            <form onSubmit={changeTemporaryPassword}>
+              <h2>Change your temporary password</h2>
+              <p className="sub">Create your private password before opening the provider workspace.</p>
+              <Field label="New password"><input required autoComplete="new-password" type="password" minLength={8} maxLength={128} value={password} onChange={(e) => setPassword(e.target.value)} /></Field>
+              <div className="space-top"><Field label="Confirm new password"><input required autoComplete="new-password" type="password" minLength={8} maxLength={128} value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} /></Field></div>
+              <button disabled={busy} className="btn full-width space-top">Change password and continue</button>
+            </form>
+          ) : resetToken ? (
             <form onSubmit={reset}>
               <h2>Create new password</h2>
               <p className="sub">Enter the new password twice to confirm it.</p>
@@ -375,7 +398,7 @@ export default function AuthPage() {
                 ← Back
               </button>
               <h2 id="authHeading" style={{ marginTop: 22 }}>
-                {role === 'admin' ? 'Administrator' : role === 'provider' ? 'Provider' : 'Patient'}{' '}
+                {role === 'admin' ? 'Administrator' : role === 'provider_manager' ? 'Provider Manager' : role === 'provider' ? 'Provider' : 'Patient'}{' '}
                 access
               </h2>
               {mode !== 'forgot' && (

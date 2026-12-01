@@ -97,7 +97,7 @@ function ProviderFilter({
 
 export default function AppointmentsPage({ cancellations = false }: { cancellations?: boolean }) {
   const { user, data } = useApp();
-  const admin = user?.role === 'admin';
+  const admin = user?.role === 'admin' || user?.role === 'provider_manager';
   const [search, setSearch] = useState(''),
     [providers, setProviders] = useState<string[]>(savedProviderFilters),
     [status, setStatus] = useState(''),

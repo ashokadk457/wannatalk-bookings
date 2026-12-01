@@ -8,7 +8,7 @@ import { Channels, deliverySummary, PatientSelect, ProviderSelect, ResourceState
 import type { Delivery, WaitingEntry } from '../../types';
 export default function WaitingPage() {
   const { user, data, run, notify } = useApp(),
-    admin = user?.role === 'admin',
+    admin = user?.role === 'admin' || user?.role === 'provider_manager',
     resource = useResource<{ entries: WaitingEntry[] }>('/waiting-list');
   const [patientId, setPatient] = useState(''),
     [providerId, setProvider] = useState(''),

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { cleanChannels, sendPatientCommunication } from '../communications.js';
 import { authRequired } from '../middleware/authRequired.js';
+import { canAccessProvider } from '../providerAccess.js';
 
 export const waitingListRouter = Router();
 
@@ -24,6 +25,9 @@ waitingListRouter.get('/', authRequired(), async (req, res) => {
   } else if (req.user.role === 'provider') {
     params.push(req.user.id);
     where = `WHERE (pro.user_id = $1 OR w.provider_id IS NULL)`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    where = `WHERE w.provider_id IS NOT NULL AND EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=w.provider_id AND pma.user_id=$1)`;
   }
   const result = await query(
     `SELECT w.*, pu.full_name AS patient_name, pru.full_name AS provider_name, l.name AS location_name
@@ -40,7 +44,7 @@ waitingListRouter.get('/', authRequired(), async (req, res) => {
   res.json({ entries: result.rows });
 });
 
-waitingListRouter.post('/', authRequired(['patient', 'admin', 'provider']), async (req, res) => {
+waitingListRouter.post('/', authRequired(['patient', 'admin', 'provider', 'provider_manager']), async (req, res) => {
   let patientId = String(req.body.patientId || '');
   let providerId = req.body.providerId ? String(req.body.providerId) : null;
   const locationId = req.body.locationId ? String(req.body.locationId) : null;
@@ -50,6 +54,7 @@ waitingListRouter.post('/', authRequired(['patient', 'admin', 'provider']), asyn
   const channels = cleanChannels(req.body.channels);
   if (req.user.role === 'patient') patientId = await patientForUser(req.user.id);
   if (req.user.role === 'provider') providerId = await providerForUser(req.user.id);
+  if (req.user.role === 'provider_manager' && (!providerId || !(await canAccessProvider(req.user, providerId)))) return res.status(404).json({ error: 'Provider not found' });
   if (!patientId || !dateFrom || !dateTo || dateTo < dateFrom || !channels.length) return res.status(400).json({ error: 'Patient, valid date range, and notification channel are required' });
   const result = await query(
     `INSERT INTO waiting_list_entries
@@ -65,19 +70,22 @@ waitingListRouter.post('/', authRequired(['patient', 'admin', 'provider']), asyn
   res.status(201).json({ entry: result.rows[0] });
 });
 
-waitingListRouter.patch('/:id/cancel', authRequired(['patient', 'admin']), async (req, res) => {
+waitingListRouter.patch('/:id/cancel', authRequired(['patient', 'admin', 'provider_manager']), async (req, res) => {
   const params = [req.params.id];
   let access = '';
   if (req.user.role === 'patient') {
     params.push(req.user.id);
     access = `AND EXISTS (SELECT 1 FROM patients p WHERE p.id = waiting_list_entries.patient_id AND p.user_id = $2)`;
+  } else if (req.user.role === 'provider_manager') {
+    params.push(req.user.id);
+    access = `AND EXISTS (SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=waiting_list_entries.provider_id AND pma.user_id=$2)`;
   }
   const result = await query(`UPDATE waiting_list_entries SET status = 'cancelled', updated_at = now() WHERE id = $1 ${access} RETURNING *`, params);
   if (!result.rows[0]) return res.status(404).json({ error: 'Waiting-list request not found' });
   res.json({ entry: result.rows[0] });
 });
 
-waitingListRouter.get('/matches/:appointmentId', authRequired(['admin', 'provider']), async (req, res) => {
+waitingListRouter.get('/matches/:appointmentId', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const appointmentResult = await query(
     `SELECT a.*, l.name AS location_name FROM appointments a LEFT JOIN locations l ON l.id = a.location_id WHERE a.id = $1`,
     [req.params.appointmentId]
@@ -88,6 +96,7 @@ waitingListRouter.get('/matches/:appointmentId', authRequired(['admin', 'provide
     const providerId = await providerForUser(req.user.id);
     if (providerId !== appointment.provider_id) return res.status(403).json({ error: 'Not allowed' });
   }
+  if (req.user.role === 'provider_manager' && !(await canAccessProvider(req.user, appointment.provider_id))) return res.status(404).json({ error: 'Appointment not found' });
   const result = await query(
     `SELECT w.*, u.full_name AS patient_name
      FROM waiting_list_entries w
@@ -106,12 +115,13 @@ waitingListRouter.get('/matches/:appointmentId', authRequired(['admin', 'provide
   res.json({ appointment, matches: result.rows });
 });
 
-waitingListRouter.post('/:id/notify', authRequired(['admin', 'provider']), async (req, res) => {
+waitingListRouter.post('/:id/notify', authRequired(['admin', 'provider', 'provider_manager']), async (req, res) => {
   const appointmentId = String(req.body.appointmentId || '');
   if (!appointmentId) return res.status(400).json({ error: 'Choose a cancelled appointment opening' });
   const entryResult = await query(`SELECT * FROM waiting_list_entries WHERE id = $1 AND status = 'active'`, [req.params.id]);
   const entry = entryResult.rows[0];
   if (!entry) return res.status(404).json({ error: 'Active waiting-list request not found' });
+  if (req.user.role === 'provider_manager' && entry.provider_id && !(await canAccessProvider(req.user, entry.provider_id))) return res.status(404).json({ error: 'Active waiting-list request not found' });
   const appointmentResult = await query(
     `SELECT a.*, u.full_name AS provider_name, l.name AS location_name
      FROM appointments a JOIN providers p ON p.id = a.provider_id JOIN app_users u ON u.id = p.user_id
@@ -124,6 +134,7 @@ waitingListRouter.post('/:id/notify', authRequired(['admin', 'provider']), async
     const providerId = await providerForUser(req.user.id);
     if (providerId !== appointment.provider_id) return res.status(403).json({ error: 'Not allowed' });
   }
+  if (req.user.role === 'provider_manager' && !(await canAccessProvider(req.user, appointment.provider_id))) return res.status(404).json({ error: 'Appointment not found' });
   const date = new Date(`${String(appointment.appointment_date).slice(0, 10)}T00:00:00`).toLocaleDateString('en-ZA', { day: '2-digit', month: 'short', year: 'numeric' });
   const message = `A WannaTalk cancellation appointment is available with ${appointment.provider_name} on ${date} at ${String(appointment.appointment_time).slice(0, 5)} (${appointment.location_name || appointment.mode}). Sign in to book it. Availability is not guaranteed.`;
   const delivery = await sendPatientCommunication({ patientId: entry.patient_id, providerId: appointment.provider_id, appointmentId: appointment.id, waitingListEntryId: entry.id, sentByUserId: req.user.id, channels: entry.notification_channels, subject: 'WannaTalk cancellation appointment available', message });

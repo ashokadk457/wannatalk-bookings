@@ -31,10 +31,12 @@ const fields = [
   'mode',
 ];
 export default function AutomaticRemindersPage() {
+  const { user, data, notify } = useApp();
+  const [providerId, setProviderId] = useState(() => user?.role === 'provider_manager' ? data.providers[0]?.id || '' : '');
+  const endpoint = user?.role === 'provider_manager' ? `/automatic-reminders?providerId=${encodeURIComponent(providerId)}` : '/automatic-reminders';
   const resource = useResource<{ settings: Settings; deliveries: Delivery[]; timezone: string }>(
-    '/automatic-reminders',
+    endpoint,
   );
-  const { notify } = useApp();
   const [settings, setSettings] = useState<Settings | null>(null),
     [tab, setTab] = useState('en'),
     [busy, setBusy] = useState(false);
@@ -44,6 +46,7 @@ export default function AutomaticRemindersPage() {
       setTab(resource.value.settings.language);
     }
   }, [resource.value, settings]);
+  useEffect(() => { setSettings(null); }, [providerId]);
   function changeTemplate(kind: string, field: string, value: string) {
     setSettings((current) =>
       current
@@ -66,7 +69,7 @@ export default function AutomaticRemindersPage() {
       return notify('Choose at least one reminder time');
     setBusy(true);
     try {
-      await mutate('/automatic-reminders', 'PUT', settings);
+      await mutate(endpoint, 'PUT', { ...settings, providerId });
       notify('Automatic reminder settings saved');
       await resource.reload();
     } catch (error) {
@@ -81,6 +84,7 @@ export default function AutomaticRemindersPage() {
         title="Reminder Setting"
         subtitle="Email appointment reminders to you and your patients at the times you choose."
       />
+      {user?.role === 'provider_manager' && <Card><Field label="Provider"><select value={providerId} onChange={(event) => setProviderId(event.target.value)}>{data.providers.map((provider) => <option key={provider.id} value={provider.id}>{provider.full_name}</option>)}</select></Field></Card>}
       <ResourceState
         loading={resource.loading}
         error={resource.error}

@@ -3,15 +3,16 @@ import { useApp } from '../../app/AppContext';
 
 export default function BillingNav() {
   const { user } = useApp();
-  if (user?.role === 'provider') {
+  if (user?.role === 'provider' || user?.role === 'provider_manager') {
+    const base = user.role === 'provider_manager' ? '/provider_manager' : '/provider';
     return (
       <nav className="billing-nav" aria-label="Billing sections">
-        <NavLink to="/provider/billing/overview">Overview</NavLink>
-        <NavLink to="/provider/billing/profile">Billing &amp; bank details</NavLink>
-        <NavLink to="/provider/billing/invoices">Invoices</NavLink>
-        <NavLink to="/provider/billing/quotes">Quotes</NavLink>
-        <NavLink to="/provider/billing/outstanding">Outstanding</NavLink>
-        <NavLink to="/provider/billing/statements">Statements</NavLink>
+        <NavLink to={`${base}/billing/overview`}>Overview</NavLink>
+        <NavLink to={`${base}/billing/profile`}>Billing &amp; bank details</NavLink>
+        <NavLink to={`${base}/billing/invoices`}>Invoices</NavLink>
+        <NavLink to={`${base}/billing/quotes`}>Quotes</NavLink>
+        <NavLink to={`${base}/billing/outstanding`}>Outstanding</NavLink>
+        <NavLink to={`${base}/billing/statements`}>Statements</NavLink>
       </nav>
     );
   }

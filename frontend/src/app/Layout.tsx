@@ -17,6 +17,12 @@ const mobileNavigation: Record<Role, { path: string; label: string; icon: string
     { path: 'availability', label: 'Slots', icon: 'clock' },
     { path: 'patients', label: 'Patients', icon: 'patients' },
   ],
+  provider_manager: [
+    { path: 'dashboard', label: 'Home', icon: 'home' },
+    { path: 'calendar', label: 'Calendar', icon: 'calendar' },
+    { path: 'availability', label: 'Slots', icon: 'clock' },
+    { path: 'patients', label: 'Patients', icon: 'patients' },
+  ],
   admin: [
     { path: 'overview', label: 'Home', icon: 'home' },
     { path: 'registrations', label: 'Registrations', icon: 'register' },
@@ -187,12 +193,12 @@ export default function Layout({ role }: { role: Role }) {
       location.pathname.endsWith(`/${item.path}`) ||
       (item.path === 'billing' && location.pathname.startsWith('/admin/billing/')),
   );
-  const provider = data.providers.find((p) => p.id === user.entityId);
+  const provider = data.providers.find((p) => p.id === user.entityId) || (role === 'provider_manager' ? data.providers[0] : undefined);
   const mobileItems = mobileNavigation[role];
   const mobilePathIsPrimary = mobileItems.some((item) => item.path === current?.path);
   const dashboard = current?.path === 'dashboard' || current?.path === 'overview';
   const title = dashboard
-    ? role === 'provider'
+      ? role === 'provider' || role === 'provider_manager'
       ? `Good ${new Date().getHours() < 12 ? 'morning' : 'afternoon'}, ${user.fullName.split(' ')[0]}`
       : 'Practice dashboard'
     : current?.label || 'WannaTalk';
@@ -209,7 +215,7 @@ export default function Layout({ role }: { role: Role }) {
         <div className="nav-section-label">
           {role === 'admin'
             ? 'Practice management'
-            : role === 'provider'
+            : role === 'provider' || role === 'provider_manager'
               ? 'Provider workspace'
               : 'Patient portal'}
         </div>
@@ -233,7 +239,7 @@ export default function Layout({ role }: { role: Role }) {
             <strong>{user.fullName}</strong>
             <span>
               {provider?.professional_title ||
-                (role === 'admin' ? 'Administrator' : 'Patient account')}
+                (role === 'admin' ? 'Administrator' : role === 'provider_manager' ? 'Provider Manager' : 'Patient account')}
             </span>
           </div>
         </div>
@@ -278,7 +284,9 @@ export default function Layout({ role }: { role: Role }) {
                   ? 'Choose a provider, date and available time.'
                   : role === 'admin'
                     ? 'Appointments, registrations and provider presence across the practice.'
-                    : 'Capture bookings, reminders and patient updates from one clear dashboard.'}
+                    : role === 'provider_manager'
+                      ? 'Manage only the providers assigned to your account.'
+                      : 'Capture bookings, reminders and patient updates from one clear dashboard.'}
               </p>
             )}
           </div>

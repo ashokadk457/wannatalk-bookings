@@ -2,9 +2,15 @@ import { Router } from 'express';
 import { query } from '../db.js';
 import { authRequired } from '../middleware/authRequired.js';
 import { defaultAutomaticTemplates, validateSettings } from '../automaticReminderContent.js';
+import { canAccessProvider } from '../providerAccess.js';
 export const automaticRemindersRouter = Router();
-automaticRemindersRouter.use(authRequired(['provider']));
+automaticRemindersRouter.use(authRequired(['provider', 'provider_manager']));
 async function providerId(req) {
+  if (req.user.role === 'provider_manager') {
+    const id = String(req.query.providerId || req.body.providerId || '');
+    if (!id || !(await canAccessProvider(req.user, id))) throw Object.assign(new Error('Provider not found'), {statusCode:404});
+    return id;
+  }
   const result = await query('SELECT id FROM providers WHERE user_id=$1', [req.user.id]);
   if (!result.rows[0]) throw Object.assign(new Error('Provider profile not found'), {statusCode:404});
   return result.rows[0].id;

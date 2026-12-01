@@ -3,6 +3,7 @@ import { query, withTransaction } from '../db.js';
 import { generateStoredInvoicePdf, parseInvoiceAmount, formatDate } from '../invoice.js';
 import { sendInvoiceEmail } from '../mail.js';
 import { authRequired } from '../middleware/authRequired.js';
+import { accessibleProviderIds, canAccessProvider } from '../providerAccess.js';
 
 export const invoicesRouter = Router();
 const asyncHandler = fn => (req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
@@ -14,8 +15,7 @@ const seededDefaultBank={bankAccountHolder:'Louw Alberts',bankName:'FNB',bankAcc
 async function ownsInvoice(db,user,invoice){
   if(user.role==='admin')return true;
   if(!invoice?.provider_id)return false;
-  const result=await db.query(`SELECT 1 FROM providers WHERE id=$1 AND user_id=$2`,[invoice.provider_id,user.id]);
-  return Boolean(result.rows[0]);
+  return canAccessProvider(user,invoice.provider_id,db);
 }
 
 async function loadDefaultBank(db){
@@ -85,24 +85,25 @@ async function voidInvoice(client,user,invoice,reason,action='Deleted invoice',d
   await client.query(`INSERT INTO audit_logs(user_id,user_name,user_role,action,details) VALUES($1,$2,$3,$4,$5::jsonb)`,[user.id,user.name||user.email||'Administrator',user.role,action,JSON.stringify({invoiceId:invoice.id,invoiceNumber:invoice.invoice_number,reason:deletionReason,previousStatus:invoice.status,releasedPaymentAllocations:activeAllocations.map(x=>({paymentId:x.payment_id,amount:Number(x.amount)})),preservedCreditNotes:issuedCredits.map(x=>({creditNoteId:x.id,creditNoteNumber:x.credit_note_number,amount:Number(x.amount)})),preservedRefunds:paidRefunds.map(x=>({refundId:x.id,amount:Number(x.amount),refundDate:x.refund_date})),...details})]);
 }
 
-invoicesRouter.get('/',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
+invoicesRouter.get('/',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
+  const providerIds=await accessibleProviderIds(req.user);
   await query(`UPDATE invoices SET status='Overdue',updated_at=now() WHERE status='Issued' AND outstanding_balance>0 AND due_at<now()`);
-  const legacyCancelled=await query(`UPDATE invoices i SET status_before_delete=i.status,status='Void',deleted_at=now(),deleted_by_user_id=$1,deleted_by_name=$2,deletion_reason='Automatically deleted because all linked appointments were cancelled',billing_review=false,billing_review_reason=NULL,updated_at=now() WHERE i.deleted_at IS NULL AND i.status NOT IN('Void','Credited') AND EXISTS(SELECT 1 FROM invoice_items linked WHERE linked.invoice_id=i.id) AND NOT EXISTS(SELECT 1 FROM invoice_items manual WHERE manual.invoice_id=i.id AND manual.appointment_id IS NULL) AND NOT EXISTS(SELECT 1 FROM invoice_items item JOIN appointments a ON a.id=item.appointment_id WHERE item.invoice_id=i.id AND a.status<>'Cancelled') AND COALESCE(i.payments_received,0)=0 AND NOT EXISTS(SELECT 1 FROM billing_payment_allocations allocation JOIN billing_payments payment ON payment.id=allocation.payment_id WHERE allocation.invoice_id=i.id AND payment.status='Active') AND NOT EXISTS(SELECT 1 FROM billing_credit_notes credit WHERE credit.invoice_id=i.id AND credit.status='Issued') AND NOT EXISTS(SELECT 1 FROM billing_refunds refund WHERE refund.invoice_id=i.id AND refund.status='Paid') RETURNING i.id,i.invoice_number`,[req.user.id,req.user.name||req.user.email||'System']);
+  const legacyCancelled=await query(`UPDATE invoices i SET status_before_delete=i.status,status='Void',deleted_at=now(),deleted_by_user_id=$1,deleted_by_name=$2,deletion_reason='Automatically deleted because all linked appointments were cancelled',billing_review=false,billing_review_reason=NULL,updated_at=now() WHERE i.deleted_at IS NULL AND i.status NOT IN('Void','Credited') AND ($3::uuid[] IS NULL OR i.provider_id=ANY($3::uuid[])) AND EXISTS(SELECT 1 FROM invoice_items linked WHERE linked.invoice_id=i.id) AND NOT EXISTS(SELECT 1 FROM invoice_items manual WHERE manual.invoice_id=i.id AND manual.appointment_id IS NULL) AND NOT EXISTS(SELECT 1 FROM invoice_items item JOIN appointments a ON a.id=item.appointment_id WHERE item.invoice_id=i.id AND a.status<>'Cancelled') AND COALESCE(i.payments_received,0)=0 AND NOT EXISTS(SELECT 1 FROM billing_payment_allocations allocation JOIN billing_payments payment ON payment.id=allocation.payment_id WHERE allocation.invoice_id=i.id AND payment.status='Active') AND NOT EXISTS(SELECT 1 FROM billing_credit_notes credit WHERE credit.invoice_id=i.id AND credit.status='Issued') AND NOT EXISTS(SELECT 1 FROM billing_refunds refund WHERE refund.invoice_id=i.id AND refund.status='Paid') RETURNING i.id,i.invoice_number`,[req.user.id,req.user.name||req.user.email||'System',providerIds]);
   if(legacyCancelled.rows.length)await query(`INSERT INTO audit_logs(user_id,user_name,user_role,action,details) VALUES($1,$2,$3,'Automatically deleted legacy cancelled-appointment invoices',$4::jsonb)`,[req.user.id,req.user.name||req.user.email||'System',req.user.role,JSON.stringify({invoices:legacyCancelled.rows})]);
-  const result=await query(`SELECT i.id,i.invoice_number,i.provider_id,i.patient_id,i.company_id,i.issue_date::text,i.due_date::text,i.due_at,i.total_amount,i.payments_received,i.outstanding_balance,i.status,i.billing_review,i.billing_review_reason,i.billing_customer_type,u.full_name patient_name,pu.full_name provider_name,c.registered_name company_name,a.appointment_date::text,a.appointment_time::time::text appointment_time,a.appointment_type service,(SELECT COUNT(*)>0 AND BOOL_AND(ap.status='Cancelled') FROM invoice_items iic JOIN appointments ap ON ap.id=iic.appointment_id WHERE iic.invoice_id=i.id) appointments_cancelled FROM invoices i JOIN patients p ON p.id=i.patient_id JOIN app_users u ON u.id=p.user_id LEFT JOIN providers pr ON pr.id=i.provider_id LEFT JOIN app_users pu ON pu.id=pr.user_id LEFT JOIN billing_companies c ON c.id=i.company_id LEFT JOIN LATERAL (SELECT ap.appointment_date,ap.appointment_time,ap.appointment_type FROM invoice_items ii JOIN appointments ap ON ap.id=ii.appointment_id WHERE ii.invoice_id=i.id ORDER BY ii.created_at LIMIT 1) a ON true WHERE i.deleted_at IS NULL AND ($1::uuid IS NULL OR EXISTS(SELECT 1 FROM providers owned WHERE owned.id=i.provider_id AND owned.user_id=$1)) ORDER BY i.issue_date DESC,i.created_at DESC`,[req.user.role==='provider'?req.user.id:null]);
+  const result=await query(`SELECT i.id,i.invoice_number,i.provider_id,i.patient_id,i.company_id,i.issue_date::text,i.due_date::text,i.due_at,i.total_amount,i.payments_received,i.outstanding_balance,i.status,i.billing_review,i.billing_review_reason,i.billing_customer_type,u.full_name patient_name,pu.full_name provider_name,c.registered_name company_name,a.appointment_date::text,a.appointment_time::time::text appointment_time,a.appointment_type service,(SELECT COUNT(*)>0 AND BOOL_AND(ap.status='Cancelled') FROM invoice_items iic JOIN appointments ap ON ap.id=iic.appointment_id WHERE iic.invoice_id=i.id) appointments_cancelled FROM invoices i JOIN patients p ON p.id=i.patient_id JOIN app_users u ON u.id=p.user_id LEFT JOIN providers pr ON pr.id=i.provider_id LEFT JOIN app_users pu ON pu.id=pr.user_id LEFT JOIN billing_companies c ON c.id=i.company_id LEFT JOIN LATERAL (SELECT ap.appointment_date,ap.appointment_time,ap.appointment_type FROM invoice_items ii JOIN appointments ap ON ap.id=ii.appointment_id WHERE ii.invoice_id=i.id ORDER BY ii.created_at LIMIT 1) a ON true WHERE i.deleted_at IS NULL AND ($1='admin' OR ($1='provider' AND pr.user_id=$2) OR ($1='provider_manager' AND EXISTS(SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=i.provider_id AND pma.user_id=$2))) ORDER BY i.issue_date DESC,i.created_at DESC`,[req.user.role,req.user.id]);
   res.json({invoices:result.rows.map(x=>({...x,total_amount:Number(x.total_amount),payments_received:Number(x.payments_received),outstanding_balance:Number(x.outstanding_balance)}))});
 }));
 
-invoicesRouter.get('/deleted',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
-  const result=await query(`SELECT i.id,i.invoice_number,i.issue_date::text,i.total_amount,i.payments_received,i.outstanding_balance,i.status_before_delete,i.deleted_at,i.deleted_by_name,i.deletion_reason,i.billing_customer_type,u.full_name patient_name,pu.full_name provider_name,c.registered_name company_name FROM invoices i JOIN patients p ON p.id=i.patient_id JOIN app_users u ON u.id=p.user_id LEFT JOIN providers pr ON pr.id=i.provider_id LEFT JOIN app_users pu ON pu.id=pr.user_id LEFT JOIN billing_companies c ON c.id=i.company_id WHERE i.deleted_at IS NOT NULL AND ($1::uuid IS NULL OR EXISTS(SELECT 1 FROM providers owned WHERE owned.id=i.provider_id AND owned.user_id=$1)) ORDER BY i.deleted_at DESC`,[req.user.role==='provider'?req.user.id:null]);
+invoicesRouter.get('/deleted',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
+  const result=await query(`SELECT i.id,i.invoice_number,i.issue_date::text,i.total_amount,i.payments_received,i.outstanding_balance,i.status_before_delete,i.deleted_at,i.deleted_by_name,i.deletion_reason,i.billing_customer_type,u.full_name patient_name,pu.full_name provider_name,c.registered_name company_name FROM invoices i JOIN patients p ON p.id=i.patient_id JOIN app_users u ON u.id=p.user_id LEFT JOIN providers pr ON pr.id=i.provider_id LEFT JOIN app_users pu ON pu.id=pr.user_id LEFT JOIN billing_companies c ON c.id=i.company_id WHERE i.deleted_at IS NOT NULL AND ($1='admin' OR ($1='provider' AND pr.user_id=$2) OR ($1='provider_manager' AND EXISTS(SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=i.provider_id AND pma.user_id=$2))) ORDER BY i.deleted_at DESC`,[req.user.role,req.user.id]);
   res.json({invoices:result.rows.map(x=>({...x,total_amount:Number(x.total_amount),payments_received:Number(x.payments_received),outstanding_balance:Number(x.outstanding_balance)}))});
 }));
 
-invoicesRouter.get('/account-balance',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
+invoicesRouter.get('/account-balance',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
   const patientId=String(req.query.patientId||'');
   const providerId=String(req.query.providerId||'');
   if(!patientId||!providerId)throw fail('Patient and provider are required');
-  if(req.user.role==='provider'&&!(await query(`SELECT 1 FROM providers WHERE id=$1 AND user_id=$2`,[providerId,req.user.id])).rows[0])throw Object.assign(new Error('Not allowed'),{statusCode:403});
+  if(!(await canAccessProvider(req.user,providerId)))throw Object.assign(new Error('Not allowed'),{statusCode:403});
   const result=await query(`SELECT COALESCE(SUM(outstanding_balance),0) outstanding FROM invoices WHERE patient_id=$1 AND provider_id=$2 AND deleted_at IS NULL AND status NOT IN('Void','Credited')`,[patientId,providerId]);
   res.json({outstanding:Number(result.rows[0].outstanding||0)});
 }));
@@ -111,13 +112,13 @@ invoicesRouter.get('/settings/default-bank',authRequired(['admin']),asyncHandler
   res.json({bankAccount:await loadDefaultBank({query})});
 }));
 
-invoicesRouter.get('/edit-history',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
-  const result=await query(`SELECT h.id,h.invoice_id,h.version_number,h.edited_by_name,h.reason,h.changes,h.created_at,i.invoice_number,u.full_name patient_name,pu.full_name provider_name FROM invoice_edit_history h JOIN invoices i ON i.id=h.invoice_id JOIN patients p ON p.id=i.patient_id JOIN app_users u ON u.id=p.user_id LEFT JOIN providers pr ON pr.id=i.provider_id LEFT JOIN app_users pu ON pu.id=pr.user_id WHERE ($1::uuid IS NULL OR EXISTS(SELECT 1 FROM providers owned WHERE owned.id=i.provider_id AND owned.user_id=$1)) ORDER BY h.created_at DESC`,[req.user.role==='provider'?req.user.id:null]);
+invoicesRouter.get('/edit-history',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
+  const result=await query(`SELECT h.id,h.invoice_id,h.version_number,h.edited_by_name,h.reason,h.changes,h.created_at,i.invoice_number,u.full_name patient_name,pu.full_name provider_name FROM invoice_edit_history h JOIN invoices i ON i.id=h.invoice_id JOIN patients p ON p.id=i.patient_id JOIN app_users u ON u.id=p.user_id LEFT JOIN providers pr ON pr.id=i.provider_id LEFT JOIN app_users pu ON pu.id=pr.user_id WHERE ($1='admin' OR ($1='provider' AND pr.user_id=$2) OR ($1='provider_manager' AND EXISTS(SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=i.provider_id AND pma.user_id=$2))) ORDER BY h.created_at DESC`,[req.user.role,req.user.id]);
   res.json({history:result.rows});
 }));
 
-invoicesRouter.get('/edit-history/:historyId',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
-  const result=await query(`SELECT h.*,i.invoice_number FROM invoice_edit_history h JOIN invoices i ON i.id=h.invoice_id WHERE h.id=$1 AND ($2::uuid IS NULL OR EXISTS(SELECT 1 FROM providers owned WHERE owned.id=i.provider_id AND owned.user_id=$2))`,[req.params.historyId,req.user.role==='provider'?req.user.id:null]);
+invoicesRouter.get('/edit-history/:historyId',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
+  const result=await query(`SELECT h.*,i.invoice_number FROM invoice_edit_history h JOIN invoices i ON i.id=h.invoice_id LEFT JOIN providers pr ON pr.id=i.provider_id WHERE h.id=$1 AND ($2='admin' OR ($2='provider' AND pr.user_id=$3) OR ($2='provider_manager' AND EXISTS(SELECT 1 FROM provider_manager_assignments pma WHERE pma.provider_id=i.provider_id AND pma.user_id=$3)))`,[req.params.historyId,req.user.role,req.user.id]);
   if(!result.rows[0])return res.status(404).json({error:'Invoice history version not found'});
   res.json({version:result.rows[0]});
 }));
@@ -138,15 +139,15 @@ invoicesRouter.put('/settings/default-bank',authRequired(['admin']),asyncHandler
   res.json({bankAccount});
 }));
 
-invoicesRouter.post('/',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
+invoicesRouter.post('/',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
   const requested=Array.isArray(req.body.items)?req.body.items:[]; if(!requested.length)return res.status(400).json({error:'Add at least one invoice line'});
   const invoice=await withTransaction(async client=>{
     const appointmentIds=[...new Set(requested.map(x=>String(x.appointmentId||'')).filter(Boolean))]; let appointments=[];
     if(appointmentIds.length){const found=await client.query(`SELECT a.*,a.appointment_date::text,pt.title,pt.date_of_birth::text,u.full_name patient_name,u.email patient_email,u.mobile patient_mobile,pu.full_name provider_name FROM appointments a JOIN patients pt ON pt.id=a.patient_id JOIN app_users u ON u.id=pt.user_id JOIN providers pr ON pr.id=a.provider_id JOIN app_users pu ON pu.id=pr.user_id WHERE a.id=ANY($1::uuid[]) FOR UPDATE OF a`,[appointmentIds]);if(found.rows.length!==appointmentIds.length)throw fail('One or more appointments no longer exist');appointments=found.rows;}
     const providerId=String(req.body.providerId||appointments[0]?.provider_id||''),patientId=String(req.body.patientId||appointments[0]?.patient_id||'');
     if(!providerId||!patientId)throw fail('Select a provider and patient');
-    if(req.user.role==='provider'&&!(await client.query(`SELECT 1 FROM providers WHERE id=$1 AND user_id=$2`,[providerId,req.user.id])).rows[0])throw Object.assign(new Error('Not allowed'),{statusCode:403});
-    if(req.user.role==='provider'&&!(await client.query(`SELECT 1 FROM appointments WHERE provider_id=$1 AND patient_id=$2 LIMIT 1`,[providerId,patientId])).rows[0])throw Object.assign(new Error('You may only invoice your own patients'),{statusCode:403});
+    if(!(await canAccessProvider(req.user,providerId,client)))throw Object.assign(new Error('Not allowed'),{statusCode:403});
+    if(req.user.role!=='admin'&&!(await client.query(`SELECT 1 FROM appointments WHERE provider_id=$1 AND patient_id=$2 LIMIT 1`,[providerId,patientId])).rows[0])throw Object.assign(new Error('You may only invoice patients of an assigned provider'),{statusCode:403});
     if(appointments.some(a=>a.provider_id!==providerId||a.patient_id!==patientId))throw fail('All appointments must belong to the selected provider and patient');
     if(appointments.some(a=>['Cancelled','No-show'].includes(a.status)))throw fail('Cancelled or missed appointments must be reviewed before invoicing');
     if(appointmentIds.length){const d=await client.query(`SELECT i.id FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id WHERE ii.appointment_id=ANY($1::uuid[]) AND i.status NOT IN('Void','Credited') LIMIT 1`,[appointmentIds]);if(d.rows[0])return {...await loadInvoice(client,d.rows[0].id),existing:true};}
@@ -169,11 +170,11 @@ invoicesRouter.post('/',authRequired(['admin','provider']),asyncHandler(async(re
   });res.status(invoice.existing?200:201).json({invoice});
 }));
 
-invoicesRouter.get('/:id',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{const x=await withTransaction(c=>loadInvoice(c,req.params.id));if(!x||!(await ownsInvoice({query},req.user,x)))return res.status(404).json({error:'Invoice not found'});res.json({invoice:x});}));
-invoicesRouter.get('/:id/pdf',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{const x=await withTransaction(c=>loadInvoice(c,req.params.id));if(!x||!(await ownsInvoice({query},req.user,x)))return res.status(404).json({error:'Invoice not found'});const pdf=await generateStoredInvoicePdf(x);res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${x.invoice_number}.pdf"`);res.send(pdf);}));
-invoicesRouter.post('/:id/email',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{const x=await withTransaction(c=>loadInvoice(c,req.params.id));if(!x||!(await ownsInvoice({query},req.user,x))||x.deleted_at)return res.status(404).json({error:'Active invoice not found'});const email=x.customer_snapshot?.email||x.patient_email;if(!email)return res.status(400).json({error:'The billing customer does not have an email address'});const pdf=await generateStoredInvoicePdf(x);await sendInvoiceEmail({email,fullName:x.customer_snapshot?.contactName||x.customer_snapshot?.name||x.patient_name,subject:`Invoice ${x.invoice_number} from ${x.issuer_snapshot?.name||'WannaTalk'}`,message:`Please find invoice ${x.invoice_number}, due ${formatDate(x.due_date)}. Amount due: ${x.issuer_snapshot?.currency||'ZAR'} ${x.outstanding_balance.toFixed(2)}.`,pdfBuffer:pdf,filename:`${x.invoice_number}.pdf`});res.json({success:true,message:`Invoice ${x.invoice_number} emailed to ${email}.`});}));
+invoicesRouter.get('/:id',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{const x=await withTransaction(c=>loadInvoice(c,req.params.id));if(!x||!(await ownsInvoice({query},req.user,x)))return res.status(404).json({error:'Invoice not found'});res.json({invoice:x});}));
+invoicesRouter.get('/:id/pdf',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{const x=await withTransaction(c=>loadInvoice(c,req.params.id));if(!x||!(await ownsInvoice({query},req.user,x)))return res.status(404).json({error:'Invoice not found'});const pdf=await generateStoredInvoicePdf(x);res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition',`attachment; filename="${x.invoice_number}.pdf"`);res.send(pdf);}));
+invoicesRouter.post('/:id/email',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{const x=await withTransaction(c=>loadInvoice(c,req.params.id));if(!x||!(await ownsInvoice({query},req.user,x))||x.deleted_at)return res.status(404).json({error:'Active invoice not found'});const email=x.customer_snapshot?.email||x.patient_email;if(!email)return res.status(400).json({error:'The billing customer does not have an email address'});const pdf=await generateStoredInvoicePdf(x);await sendInvoiceEmail({email,fullName:x.customer_snapshot?.contactName||x.customer_snapshot?.name||x.patient_name,subject:`Invoice ${x.invoice_number} from ${x.issuer_snapshot?.name||'WannaTalk'}`,message:`Please find invoice ${x.invoice_number}, due ${formatDate(x.due_date)}. Amount due: ${x.issuer_snapshot?.currency||'ZAR'} ${x.outstanding_balance.toFixed(2)}.`,pdfBuffer:pdf,filename:`${x.invoice_number}.pdf`});res.json({success:true,message:`Invoice ${x.invoice_number} emailed to ${email}.`});}));
 
-invoicesRouter.patch('/:id',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
+invoicesRouter.patch('/:id',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
   const reason=String(req.body.reason||'').trim().slice(0,500);
   const requested=Array.isArray(req.body.items)?req.body.items:[];
   if(!reason)throw fail('Enter a reason for editing this invoice');
@@ -189,7 +190,7 @@ invoicesRouter.patch('/:id',authRequired(['admin','provider']),asyncHandler(asyn
     const lines=requested.map((item,index)=>{const rawRate=item.rate??item.amount,rate=Number(rawRate),quantity=Number(item.quantity??1),discount=cash(item.discountAmount||0),tax=cash(item.taxAmount||0),serviceDate=isoDate(item.serviceDate);if(rawRate===''||rawRate===null||rawRate===undefined||!Number.isFinite(rate)||rate<0||!Number.isFinite(quantity)||quantity<=0||discount<0||tax<0||!serviceDate)throw fail(`Enter valid values for line ${index+1}`);const amount=cash(rate*quantity-discount+tax);if(amount<0)throw fail(`Line ${index+1} total cannot be negative`);return{appointmentId:item.appointmentId?String(item.appointmentId):null,serviceDate,description:String(item.description||'Professional consultation').trim().slice(0,500),tariffCode:String(item.tariffCode||'').trim().slice(0,40),icd10Code:String(item.icd10Code||'').trim().slice(0,40),documentNumber:String(item.documentNumber||'').trim().slice(0,40),quantity:cash(quantity),rate:cash(rate),discount,tax,amount};});
     const appointmentIds=[...new Set(lines.map(x=>x.appointmentId).filter(Boolean))];
     if(appointmentIds.length!==lines.filter(x=>x.appointmentId).length)throw fail('The same appointment cannot appear on more than one invoice line');
-    if(appointmentIds.length){const valid=await client.query(`SELECT id,provider_id,patient_id FROM appointments WHERE id=ANY($1::uuid[])`,[appointmentIds]);if(valid.rows.length!==appointmentIds.length)throw fail('One or more linked appointments no longer exist');if(req.user.role==='provider'&&valid.rows.some(a=>String(a.provider_id)!==String(current.provider_id)||String(a.patient_id)!==String(current.patient_id)))throw Object.assign(new Error('Not allowed'),{statusCode:403});}
+    if(appointmentIds.length){const valid=await client.query(`SELECT id,provider_id,patient_id FROM appointments WHERE id=ANY($1::uuid[])`,[appointmentIds]);if(valid.rows.length!==appointmentIds.length)throw fail('One or more linked appointments no longer exist');if(req.user.role!=='admin'&&valid.rows.some(a=>String(a.provider_id)!==String(current.provider_id)||String(a.patient_id)!==String(current.patient_id)))throw Object.assign(new Error('Not allowed'),{statusCode:403});}
     const subtotal=cash(lines.reduce((sum,x)=>sum+x.rate*x.quantity,0)),discount=cash(lines.reduce((sum,x)=>sum+x.discount,0)),tax=cash(lines.reduce((sum,x)=>sum+x.tax,0)),total=cash(lines.reduce((sum,x)=>sum+x.amount,0));
     const credits=await client.query(`SELECT COALESCE(SUM(amount),0) total FROM billing_credit_notes WHERE invoice_id=$1 AND status='Issued'`,[current.id]);
     const paid=Number(current.payments_received||0),credited=Number(credits.rows[0].total||0),outstanding=Math.max(0,cash(total-paid-credited));
@@ -219,7 +220,7 @@ invoicesRouter.patch('/:id',authRequired(['admin','provider']),asyncHandler(asyn
   res.json({invoice});
 }));
 
-invoicesRouter.delete('/:id',authRequired(['admin','provider']),asyncHandler(async(req,res)=>{
+invoicesRouter.delete('/:id',authRequired(['admin','provider','provider_manager']),asyncHandler(async(req,res)=>{
   const reason=String(req.body?.reason||'').trim().slice(0,500);
   if(!reason)throw fail('Enter a reason for deleting this invoice');
   await withTransaction(async client=>{
