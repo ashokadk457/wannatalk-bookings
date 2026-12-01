@@ -114,8 +114,8 @@ export async function renderStoredInvoiceHtml(invoice) {
   const patientSummary = [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' ');
   const rows = invoice.items.map((item) => `<tr>
     <td><strong>${escapeHtml(formatDate(item.service_date||item.appointment_date))} ${escapeHtml(formatTime(item.appointment_time))}</strong><br><br><span class="code">${escapeHtml(item.tariff_code||'81305')}</span></td>
-    <td class="desc"><div class="service-main">${escapeHtml(item.description||patientSummary)}</div>${item.provider_name?`<div class="service-sub">Provided by: ${escapeHtml(item.provider_name)}</div>`:''}</td>
-    <td class="code">${escapeHtml(item.quantity||'1')}</td>
+    <td class="desc"><div class="service-main">${escapeHtml(item.description||patientSummary)}</div><div class="service-sub">Quantity: ${escapeHtml(item.quantity||'1')}${item.provider_name?` · Provided by: ${escapeHtml(item.provider_name)}`:''}</div></td>
+    <td class="code">${escapeHtml(item.icd10_code || '—')}</td>
     <td class="code">${escapeHtml(item.document_number||documentNumber)}</td>
     <td class="amount">R ${escapeHtml(formatAmount(item.rate??item.amount))}</td>
     <td class="amount">R ${escapeHtml(formatAmount(item.amount))}</td>
