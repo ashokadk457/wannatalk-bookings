@@ -387,9 +387,14 @@ export default function AuthPage() {
                   </span>
                   Powered by <strong>WannaTalk</strong>
                 </span>
-                <button type="button" className="wt-admin" onClick={() => choose('admin')}>
-                  Admin access
-                </button>
+                <span className="actions">
+                  <a className="wt-admin" href="/provider-login">
+                    Provider Manager
+                  </a>
+                  <button type="button" className="wt-admin" onClick={() => choose('admin')}>
+                    Admin access
+                  </button>
+                </span>
               </div>
             </>
           ) : (
@@ -409,7 +414,7 @@ export default function AuthPage() {
                   >
                     Login
                   </button>
-                  {role !== 'admin' && (
+                  {role !== 'admin' && role !== 'provider_manager' && (
                     <button
                       className={`tab ${mode === 'register' ? 'active' : ''}`}
                       onClick={() => setMode('register')}

@@ -193,7 +193,9 @@ export default function Layout({ role }: { role: Role }) {
       location.pathname.endsWith(`/${item.path}`) ||
       (item.path === 'billing' && location.pathname.startsWith('/admin/billing/')),
   );
-  const provider = data.providers.find((p) => p.id === user.entityId) || (role === 'provider_manager' ? data.providers[0] : undefined);
+  const provider = role === 'provider'
+    ? data.providers.find((p) => p.id === user.entityId)
+    : undefined;
   const mobileItems = mobileNavigation[role];
   const mobilePathIsPrimary = mobileItems.some((item) => item.path === current?.path);
   const dashboard = current?.path === 'dashboard' || current?.path === 'overview';
@@ -238,8 +240,10 @@ export default function Layout({ role }: { role: Role }) {
           <div>
             <strong>{user.fullName}</strong>
             <span>
-              {provider?.professional_title ||
-                (role === 'admin' ? 'Administrator' : role === 'provider_manager' ? 'Provider Manager' : 'Patient account')}
+              {role === 'provider_manager'
+                ? 'Provider Manager'
+                : provider?.professional_title ||
+                  (role === 'admin' ? 'Administrator' : 'Patient account')}
             </span>
           </div>
         </div>
