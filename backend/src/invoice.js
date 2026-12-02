@@ -62,8 +62,8 @@ function formatDateOfBirth(value) {
 }
 
 function fillPlaceholder(html, className, value) {
-  const pattern = new RegExp(`(<span class="${className}">)[^<]*(</span>)`, 'g');
-  return html.replace(pattern, (match, open, close) => `${open}${escapeHtml(value)}${close}`);
+  const pattern = new RegExp(`(<(span|strong) class="${className}">)[^<]*(</\\2>)`, 'g');
+  return html.replace(pattern, (match, open, tagName, close) => `${open}${escapeHtml(value)}${close}`);
 }
 
 function fillImage(html, className, value) {
@@ -108,14 +108,18 @@ export async function renderStoredInvoiceHtml(invoice) {
   const documentNumber=invoice.invoice_number||invoice.quote_number||'';
   const dueDate=documentType==='Quote'?invoice.valid_until:invoice.due_date;
   const properCase = value => String(value||'').toLocaleLowerCase('en-ZA').replace(/(^|[\s'-])([\p{L}])/gu,(_,separator,letter)=>separator+letter.toLocaleUpperCase('en-ZA'));
-  const rawDisplayName = customer.name || [String(invoice.patient_title || '').trim(), String(invoice.patient_name || '').trim()].filter(Boolean).join(' ');
+  const patientTitle = String(customer.title || invoice.patient_title || '').trim();
+  const patientName = String(customer.name || invoice.patient_name || '').trim();
+  const rawDisplayName = customer.type === 'company'
+    ? patientName
+    : [patientTitle, patientName].filter(Boolean).join(' ');
   const displayName = customer.type === 'company' ? rawDisplayName : properCase(rawDisplayName);
-  const summary = formatDateOfBirth(invoice.patient_date_of_birth);
+  const summary = [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' · ');
   const patientSummary = [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' ');
   const rows = invoice.items.map((item) => `<tr>
     <td><strong>${escapeHtml(formatDate(item.service_date||item.appointment_date))} ${escapeHtml(formatTime(item.appointment_time))}</strong><br><br><span class="code">${escapeHtml(item.tariff_code||'81305')}</span></td>
-    <td class="desc"><div class="service-main">${escapeHtml(item.description||patientSummary)}</div>${item.provider_name?`<div class="service-sub">Provided by: ${escapeHtml(item.provider_name)}</div>`:''}</td>
-    <td class="code">${escapeHtml(item.quantity||'1')}</td>
+    <td class="desc"><div class="service-main">${escapeHtml(item.description||patientSummary)}</div><div class="service-sub">Quantity: ${escapeHtml(item.quantity||'1')}${item.provider_name?` · Provided by: ${escapeHtml(item.provider_name)}`:''}</div></td>
+    <td class="code">${escapeHtml(item.icd10_code || '—')}</td>
     <td class="code">${escapeHtml(item.document_number||documentNumber)}</td>
     <td class="amount">R ${escapeHtml(formatAmount(item.rate??item.amount))}</td>
     <td class="amount">R ${escapeHtml(formatAmount(item.amount))}</td>

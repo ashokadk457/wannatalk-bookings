@@ -101,7 +101,7 @@
         <tr>
           <th>Date / Time<br>Codes / NAPPI</th>
           <th>Patient / Description</th>
-          <th>ICD</th>
+          <th>ICD-10</th>
           <th>Doc.No</th>
           <th>Amount</th>
           <th>Outstanding</th>
@@ -266,9 +266,13 @@
             setText('invoice-number', invoice.invoice_number);
             setText('invoice-issued-date', formatInvoiceDate(invoice.issue_date || invoice.issued_at));
             setText('invoice-due-date', formatInvoiceDate(invoice.due_date));
-            var customerName = (invoice.customer_snapshot && invoice.customer_snapshot.name) || [invoice.patient_title, invoice.patient_name].filter(Boolean).join(' ');
-            setText('invoice-patient-name', invoice.customer_snapshot && invoice.customer_snapshot.type === 'company' ? customerName : properCase(customerName));
-            setText('invoice-patient-summary', formatDateOfBirth(invoice.patient_date_of_birth));
+            var customer = invoice.customer_snapshot || {};
+            var isCompany = customer.type === 'company';
+            var customerName = isCompany
+              ? (customer.name || invoice.patient_name || '')
+              : [customer.title || invoice.patient_title, customer.name || invoice.patient_name].filter(Boolean).join(' ');
+            setText('invoice-patient-name', isCompany ? customerName : properCase(customerName));
+            setText('invoice-patient-summary', [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' · '));
             setText('invoice-total', 'R ' + formatAmount(Number(invoice.total_amount)));
             renderItems(invoice.items || [], invoice.patient_name, invoice.patient_date_of_birth);
             renderParties(invoice);
@@ -302,7 +306,7 @@
           var title = String(patient.title || '').trim();
           var name = String(patient.name || '').trim();
           setText('invoice-patient-name', properCase([title, name].filter(Boolean).join(' ')));
-          setText('invoice-patient-summary', formatDateOfBirth(patient.dateOfBirth));
+          setText('invoice-patient-summary', [properCase(name), formatDateOfBirth(patient.dateOfBirth)].filter(Boolean).join(' · '));
           setText('invoice-provider-name', String(provider.name || '').trim());
           setText('invoice-amount', formatAmount(amount));
           setText('invoice-number', 'Preview');
