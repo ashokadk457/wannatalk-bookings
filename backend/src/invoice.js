@@ -114,7 +114,7 @@ export async function renderStoredInvoiceHtml(invoice) {
     ? patientName
     : [patientTitle, patientName].filter(Boolean).join(' ');
   const displayName = customer.type === 'company' ? rawDisplayName : properCase(rawDisplayName);
-  const summary = formatDateOfBirth(invoice.patient_date_of_birth);
+  const summary = [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' · ');
   const patientSummary = [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' ');
   const rows = invoice.items.map((item) => `<tr>
     <td><strong>${escapeHtml(formatDate(item.service_date||item.appointment_date))} ${escapeHtml(formatTime(item.appointment_time))}</strong><br><br><span class="code">${escapeHtml(item.tariff_code||'81305')}</span></td>

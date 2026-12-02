@@ -272,7 +272,7 @@
               ? (customer.name || invoice.patient_name || '')
               : [customer.title || invoice.patient_title, customer.name || invoice.patient_name].filter(Boolean).join(' ');
             setText('invoice-patient-name', isCompany ? customerName : properCase(customerName));
-            setText('invoice-patient-summary', formatDateOfBirth(invoice.patient_date_of_birth));
+            setText('invoice-patient-summary', [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' · '));
             setText('invoice-total', 'R ' + formatAmount(Number(invoice.total_amount)));
             renderItems(invoice.items || [], invoice.patient_name, invoice.patient_date_of_birth);
             renderParties(invoice);
@@ -306,7 +306,7 @@
           var title = String(patient.title || '').trim();
           var name = String(patient.name || '').trim();
           setText('invoice-patient-name', properCase([title, name].filter(Boolean).join(' ')));
-          setText('invoice-patient-summary', formatDateOfBirth(patient.dateOfBirth));
+          setText('invoice-patient-summary', [properCase(name), formatDateOfBirth(patient.dateOfBirth)].filter(Boolean).join(' · '));
           setText('invoice-provider-name', String(provider.name || '').trim());
           setText('invoice-amount', formatAmount(amount));
           setText('invoice-number', 'Preview');
