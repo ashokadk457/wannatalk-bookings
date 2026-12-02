@@ -242,6 +242,7 @@ export async function mockApi(page: Page, role: Role, authenticated = true) {
       return json({ invoice: {
         id: 'invoice-1', invoice_number: 'WT-2027-000001', issued_at: '2027-01-01',
         patient_title: 'Mr', patient_name: patient.full_name, patient_email: patient.email,
+        customer_snapshot: { type: 'patient', name: patient.full_name, title: 'Mr', email: patient.email },
         patient_date_of_birth: '1969-12-15', total_amount: 250.5,
         items: [{ appointment_id: appointment.id, appointment_date: appointmentDate, appointment_time: '10:00', description: appointment.appointment_type, provider_name: provider.full_name, amount: 250.5 }],
       } });

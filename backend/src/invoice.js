@@ -62,8 +62,8 @@ function formatDateOfBirth(value) {
 }
 
 function fillPlaceholder(html, className, value) {
-  const pattern = new RegExp(`(<span class="${className}">)[^<]*(</span>)`, 'g');
-  return html.replace(pattern, (match, open, close) => `${open}${escapeHtml(value)}${close}`);
+  const pattern = new RegExp(`(<(span|strong) class="${className}">)[^<]*(</\\2>)`, 'g');
+  return html.replace(pattern, (match, open, tagName, close) => `${open}${escapeHtml(value)}${close}`);
 }
 
 function fillImage(html, className, value) {
@@ -108,7 +108,11 @@ export async function renderStoredInvoiceHtml(invoice) {
   const documentNumber=invoice.invoice_number||invoice.quote_number||'';
   const dueDate=documentType==='Quote'?invoice.valid_until:invoice.due_date;
   const properCase = value => String(value||'').toLocaleLowerCase('en-ZA').replace(/(^|[\s'-])([\p{L}])/gu,(_,separator,letter)=>separator+letter.toLocaleUpperCase('en-ZA'));
-  const rawDisplayName = customer.name || [String(invoice.patient_title || '').trim(), String(invoice.patient_name || '').trim()].filter(Boolean).join(' ');
+  const patientTitle = String(customer.title || invoice.patient_title || '').trim();
+  const patientName = String(customer.name || invoice.patient_name || '').trim();
+  const rawDisplayName = customer.type === 'company'
+    ? patientName
+    : [patientTitle, patientName].filter(Boolean).join(' ');
   const displayName = customer.type === 'company' ? rawDisplayName : properCase(rawDisplayName);
   const summary = formatDateOfBirth(invoice.patient_date_of_birth);
   const patientSummary = [properCase(invoice.patient_name), formatDateOfBirth(invoice.patient_date_of_birth)].filter(Boolean).join(' ');

@@ -266,8 +266,12 @@
             setText('invoice-number', invoice.invoice_number);
             setText('invoice-issued-date', formatInvoiceDate(invoice.issue_date || invoice.issued_at));
             setText('invoice-due-date', formatInvoiceDate(invoice.due_date));
-            var customerName = (invoice.customer_snapshot && invoice.customer_snapshot.name) || [invoice.patient_title, invoice.patient_name].filter(Boolean).join(' ');
-            setText('invoice-patient-name', invoice.customer_snapshot && invoice.customer_snapshot.type === 'company' ? customerName : properCase(customerName));
+            var customer = invoice.customer_snapshot || {};
+            var isCompany = customer.type === 'company';
+            var customerName = isCompany
+              ? (customer.name || invoice.patient_name || '')
+              : [customer.title || invoice.patient_title, customer.name || invoice.patient_name].filter(Boolean).join(' ');
+            setText('invoice-patient-name', isCompany ? customerName : properCase(customerName));
             setText('invoice-patient-summary', formatDateOfBirth(invoice.patient_date_of_birth));
             setText('invoice-total', 'R ' + formatAmount(Number(invoice.total_amount)));
             renderItems(invoice.items || [], invoice.patient_name, invoice.patient_date_of_birth);
