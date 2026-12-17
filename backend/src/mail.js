@@ -85,6 +85,25 @@ export async function sendPasswordResetEmail({ email, fullName, token, expiresMi
   });
 }
 
+export async function sendAdminChangedPasswordEmail({ email, fullName, password, role }) {
+  const loginUrl = `${appBaseUrl}${role === 'provider' ? '/provider-login' : '/login'}`;
+  const safeName = escapeHtml(fullName || 'WannaTalk user');
+  const safePassword = escapeHtml(password);
+  const subject = 'Your WannaTalk password has been changed';
+  const text = [
+    `Hello ${fullName || 'WannaTalk user'},`,
+    '',
+    'An administrator changed your WannaTalk password.',
+    `Email: ${email}`,
+    `New password: ${password}`,
+    `Login: ${loginUrl}`,
+    '',
+    'If you did not expect this change, contact WannaTalk support immediately.',
+  ].join('\n');
+  const html = `<!doctype html><html><body style="font-family:Arial,sans-serif;color:#163d2b;background:#f2f8f4;padding:24px"><div style="max-width:600px;margin:auto;background:white;padding:32px;border-radius:16px"><h1 style="color:#064d2f">Your password has been changed</h1><p>Hello ${safeName},</p><p>An administrator changed your WannaTalk password.</p><p><strong>Email:</strong> ${escapeHtml(email)}<br><strong>New password:</strong> <code>${safePassword}</code></p><p><a href="${loginUrl}" style="display:inline-block;padding:12px 20px;background:#087a45;color:white;text-decoration:none;border-radius:10px">Sign in to WannaTalk</a></p><p style="color:#587064">If you did not expect this change, contact WannaTalk support immediately.</p></div></body></html>`;
+  return transporter().sendMail({ from: mailFrom, replyTo: mailReplyTo, to: email, subject, text, html });
+}
+
 export async function sendProviderManagerCredentialsEmail({ email, fullName, temporaryPassword }) {
   const loginUrl = `${appBaseUrl}/provider-login`;
   const safeName = escapeHtml(fullName || 'Provider manager');

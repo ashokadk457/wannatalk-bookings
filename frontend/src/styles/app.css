@@ -2141,20 +2141,25 @@ table input[type='radio'] {
 #adminShell .dashboard-table tbody tr:hover td {
   background: #f8fcf9;
 }
-#adminShell .provider-row-actions > button:nth-child(2) {
-  order: 3;
+#adminShell .directory-row-actions {
+  max-width: none;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
-#adminShell .provider-row-actions > button:nth-child(3) {
-  order: 2;
+#adminShell .directory-row-actions > button {
+  flex: 0 0 auto;
 }
-#adminShell .patient-row-actions > button:nth-child(2) {
-  order: 4;
-}
-#adminShell .patient-row-actions > button:nth-child(3) {
-  order: 2;
-}
-#adminShell .patient-row-actions > button:nth-child(4) {
-  order: 3;
+#adminShell .provider-row-actions > button:nth-child(1),
+#adminShell .patient-row-actions > button:nth-child(1) { order: 1; }
+#adminShell .provider-row-actions > button:nth-child(4),
+#adminShell .patient-row-actions > button:nth-child(4) { order: 2; }
+#adminShell .patient-row-actions > button:nth-child(5) { order: 3; }
+#adminShell .provider-row-actions > button:nth-child(2),
+#adminShell .patient-row-actions > button:nth-child(2) { order: 4; }
+#adminShell .provider-row-actions > button:nth-child(3),
+#adminShell .patient-row-actions > button:nth-child(3) { order: 5; }
+#adminShell .directory-row-actions:has(> button:nth-child(4)) {
+  min-width: max-content;
 }
 .followup-delete-action {
   display: inline-flex;
@@ -2731,6 +2736,10 @@ table input[type='radio'] {
   align-items: center;
   max-width: 360px;
   row-gap: 6px;
+}
+#adminShell .dashboard-table .directory-row-actions {
+  max-width: none;
+  flex-wrap: nowrap;
 }
 /* Appointment action controls must stay within their cell; the table itself scrolls. */
 #adminShell .appointments-admin-card .dashboard-table td:last-child {

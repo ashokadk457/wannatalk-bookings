@@ -4,12 +4,14 @@ import { useApp } from '../../app/AppContext';
 import { Card, Empty, Field, Heading, StatusPill } from '../../components/ui';
 import { mutate } from '../../services/api';
 import AccountEditor from './AccountEditor';
+import AccountPasswordModal from './AccountPasswordModal';
 import type { Patient, Provider } from '../../types';
 export default function DirectoryPage({ providers = false }: { providers?: boolean }) {
   const { user, data, run, refresh } = useApp(),
     navigate = useNavigate();
   const [search, setSearch] = useState(''),
     [edit, setEdit] = useState<Patient | Provider | null>(null),
+    [passwordAccount, setPasswordAccount] = useState<Patient | Provider | null>(null),
     [busy, setBusy] = useState(false),
     [activeFilter, setActiveFilter] = useState('');
   const [importResults, setImportResults] = useState<{ row: number; status: string; email: string; reason: string }[]>([]);
@@ -156,6 +158,14 @@ export default function DirectoryPage({ providers = false }: { providers?: boole
                               >
                                 Edit
                               </button>
+                              {admin && (
+                                <button
+                                  className="btn secondary small"
+                                  onClick={() => setPasswordAccount(account)}
+                                >
+                                  Reset password
+                                </button>
+                              )}
                               {admin && <button
                                   disabled={busy}
                                   className={`btn small ${account.is_active ? 'danger' : ''}`}
@@ -211,6 +221,7 @@ export default function DirectoryPage({ providers = false }: { providers?: boole
         )}
       </Card>
       {edit && <AccountEditor account={edit} onClose={() => setEdit(null)} />}
+      {passwordAccount && <AccountPasswordModal account={passwordAccount} onClose={() => setPasswordAccount(null)} />}
         {rows.length > 0 && <div className="pagination-controls"><span>Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, rows.length)} of {rows.length}</span><div className="actions"><button type="button" className="btn secondary small" disabled={page === 1} onClick={() => setPage((current) => current - 1)}>Previous</button><span className="pill">Page {page} of {pageCount}</span><button type="button" className="btn secondary small" disabled={page === pageCount} onClick={() => setPage((current) => current + 1)}>Next</button></div></div>}
       {importResults.length > 0 && <Card title="Import results" className="space-top"><table><thead><tr><th>Row</th><th>Email</th><th>Result</th><th>Reason</th></tr></thead><tbody>{importResults.map((result, index) => <tr key={`${result.row}-${index}`}><td>{result.row || '—'}</td><td>{result.email || '—'}</td><td><StatusPill status={result.status} /></td><td>{result.reason}</td></tr>)}</tbody></table></Card>}
     </section>

@@ -4,7 +4,7 @@ import { Router } from 'express';
 import { query, withTransaction } from '../db.js';
 import { envNumber } from '../env.js';
 import { publicUser, shouldExtendLogin, signPasswordChangeToken, signToken, verifyToken } from '../auth.js';
-import { sendPasswordResetEmail } from '../mail.js';
+import { sendAdminChangedPasswordEmail, sendPasswordResetEmail } from '../mail.js';
 import { authRequired } from '../middleware/authRequired.js';
 import {
   createMfaChallenge,
@@ -378,6 +378,85 @@ authRouter.post('/reset-password', passwordResetRateLimit, async (req, res, next
 
     if (!resetUser) return res.status(400).json({ error: 'Invalid or expired password reset link' });
     res.json({ message: 'Password updated successfully', email: resetUser.email, role: resetUser.role });
+  } catch (error) {
+    next(error);
+  }
+});
+
+authRouter.post('/admin/change-password', authRequired(['admin']), async (req, res, next) => {
+  const accountId = String(req.body.accountId || '').trim();
+  const accountType = String(req.body.accountType || '').trim();
+  const password = String(req.body.password || '');
+  const confirmPassword = String(req.body.confirmPassword || '');
+
+  if (!accountId || !['provider', 'patient'].includes(accountType)) {
+    return res.status(400).json({ error: 'Choose a provider or patient account' });
+  }
+  if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match' });
+  if (password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: 'Password must be between 8 and 128 characters' });
+  }
+
+  try {
+    const passwordHash = await bcrypt.hash(password, 12);
+    const changed = await withTransaction(async (client) => {
+      const entityTable = accountType === 'provider' ? 'providers' : 'patients';
+      const result = await client.query(
+        `SELECT u.id, u.full_name, u.email, u.role
+         FROM ${entityTable} entity
+         JOIN app_users u ON u.id = entity.user_id
+         WHERE entity.id = $1 AND u.role = $2
+         FOR UPDATE OF u`,
+        [accountId, accountType]
+      );
+      const account = result.rows[0];
+      if (!account) return null;
+
+      await client.query(
+        `UPDATE app_users
+         SET password_hash = $1, must_change_password = false,
+             temporary_password_expires_at = null, auth_version = auth_version + 1,
+             updated_at = now()
+         WHERE id = $2`,
+        [passwordHash, account.id]
+      );
+      await client.query(
+        `UPDATE trusted_devices SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL`,
+        [account.id]
+      );
+      await client.query(
+        `UPDATE auth_otp_challenges SET consumed_at = now()
+         WHERE user_id = $1 AND consumed_at IS NULL`,
+        [account.id]
+      );
+      await client.query(
+        `UPDATE password_reset_tokens SET used_at = now()
+         WHERE user_id = $1 AND used_at IS NULL`,
+        [account.id]
+      );
+      await client.query(
+        `INSERT INTO audit_logs (user_id, user_name, user_role, action, details)
+         VALUES ($1, $2, $3, 'Changed account password', $4::jsonb)`,
+        [req.user.id, req.user.name || req.user.email || 'Administrator', req.user.role,
+          JSON.stringify({ targetUserId: account.id, targetRole: account.role, targetEmail: account.email })]
+      );
+      return account;
+    });
+
+    if (!changed) return res.status(404).json({ error: 'Account not found' });
+    try {
+      await sendAdminChangedPasswordEmail({
+        email: changed.email,
+        fullName: changed.full_name,
+        password,
+        role: changed.role,
+      });
+    } catch (mailError) {
+      console.error('Changed-password email failed:', mailError.message);
+      return res.status(502).json({ error: 'Password changed, but the email could not be sent' });
+    }
+    res.json({ message: `Password updated and emailed to ${changed.full_name}` });
   } catch (error) {
     next(error);
   }
